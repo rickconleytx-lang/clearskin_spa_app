@@ -45,3 +45,12 @@ cloudinary==1.45.0
 cryptography==47.0.0
 stripe==15.6.1
 openai==3.35.1
+
+# Master Admin APNs HTTP/2 transport
+httpx[http2]==0.29.0
+httpcore==1.0.9
+h2==4.4.1
+hpack==4.2.0
+hyperframe==6.1.0
+anyio==4.16.0
+h11==0.16.0

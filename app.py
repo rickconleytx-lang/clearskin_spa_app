@@ -1448,7 +1448,15 @@ def _reserve_master_admin_alert(
         if settings[1]:
             channels.append("sms")
 
-        if not channels:
+        # Local Notification History does not depend on
+        # Email or SMS delivery being enabled.
+        import os
+
+        history_enabled = os.environ.get(
+            "PSP_APNS_API_ENVIRONMENT", ""
+        ).strip() == "local"
+
+        if not channels and not history_enabled:
             conn.rollback()
             return {
                 "status": "channels_disabled",
@@ -1566,6 +1574,30 @@ def _reserve_master_admin_alert(
                     alert_event_id,
                     channel,
                 ),
+            )
+
+        # APNs delivery records are separate from Email/SMS.
+        # Only newly reserved alerts enter the enqueue service.
+        # An APNs-specific failure must not discard an otherwise
+        # valid alert event or existing Email/SMS reservations.
+        if history_enabled:
+            from services.psp_master_admin_apns_enqueue import (
+                try_enqueue_new_alert_apns,
+            )
+
+            try_enqueue_new_alert_apns(
+                cur=cur,
+                user_id=master_admin_user_id,
+                alert_event_id=alert_event_id,
+            )
+
+        # No Email/SMS deliveries require processing.
+        # Finalize the existing delivery lifecycle without
+        # marking the notification read or acknowledged.
+        if not channels:
+            _complete_master_admin_alert_if_terminal(
+                cur,
+                alert_event_id=alert_event_id,
             )
 
         conn.commit()
@@ -10048,6 +10080,46 @@ def master_admin_api_required(view_function):
     return wrapped_view
 
 
+# Native Master Admin APNs device registration.
+# This blueprint uses the existing Bearer-session authorization.
+# APNs registration remains disabled until separate server-side
+# configuration and the database migration are available.
+from services.psp_master_admin_apns_api import (
+    create_master_admin_apns_blueprint,
+)
+
+app.register_blueprint(
+    create_master_admin_apns_blueprint(
+        auth_required=master_admin_api_required,
+        connection_factory=get_db_connection,
+        audit_log=lambda **kwargs: log_audit(**kwargs),
+        session_inactivity_minutes=(
+            MASTER_ADMIN_API_SESSION_INACTIVITY_MINUTES
+        ),
+    )
+)
+
+# Authoritative Master Admin Notification History.
+# Uses existing Bearer-session authentication.
+# Restricted to explicitly configured Local development.
+# Reading notifications does not acknowledge alerts
+# or resolve operational issues.
+from services.psp_master_admin_notification_history_api import (
+    create_master_admin_notification_history_blueprint,
+)
+
+app.register_blueprint(
+    create_master_admin_notification_history_blueprint(
+        auth_required=master_admin_api_required,
+        connection_factory=get_db_connection,
+        session_inactivity_minutes=(
+            MASTER_ADMIN_API_SESSION_INACTIVITY_MINUTES
+        ),
+    )
+)
+
+
+
 def _master_admin_request_is_loopback():
     remote_addr = str(
         request.remote_addr
@@ -12910,6 +12982,42 @@ def master_admin_api_notification_settings():
     cur = conn.cursor()
 
     try:
+        from services.psp_master_admin_session_authorization import (
+            lock_authorized_session,
+        )
+
+        conn.autocommit = False
+
+        session_id = api_context.get(
+            "master_admin_api_session_id"
+        )
+
+        if (
+            type(session_id) is not int
+            or not 0 < session_id <= 9223372036854775807
+            or not lock_authorized_session(
+                cur=cur,
+                user_id=user_id,
+                session_id=session_id,
+                inactivity_minutes=(
+                    MASTER_ADMIN_API_SESSION_INACTIVITY_MINUTES
+                ),
+            )
+        ):
+            conn.rollback()
+
+            return _mfa_no_store((
+                jsonify({
+                    "success": False,
+                    "error": "session_invalid",
+                    "message": (
+                        "Your Master Admin session is no longer "
+                        "valid. Please sign in again."
+                    ),
+                }),
+                401,
+            ))
+
         cur.execute(
             """
             SELECT
@@ -13111,6 +13219,43 @@ def master_admin_api_update_notification_settings():
     cur = conn.cursor()
 
     try:
+        from services.psp_master_admin_session_authorization import (
+            lock_authorized_session,
+        )
+
+        conn.autocommit = False
+
+        session_id = api_context.get(
+            "master_admin_api_session_id"
+        )
+
+        if (
+            type(session_id) is not int
+            or not 0 < session_id <= 9223372036854775807
+            or not lock_authorized_session(
+                cur=cur,
+                user_id=user_id,
+                session_id=session_id,
+                inactivity_minutes=(
+                    MASTER_ADMIN_API_SESSION_INACTIVITY_MINUTES
+                ),
+                account_write=True,
+            )
+        ):
+            conn.rollback()
+
+            return _mfa_no_store((
+                jsonify({
+                    "success": False,
+                    "error": "session_invalid",
+                    "message": (
+                        "Your Master Admin session is no longer "
+                        "valid. Please sign in again."
+                    ),
+                }),
+                401,
+            ))
+
         cur.execute(
             """
             SELECT
@@ -13120,7 +13265,7 @@ def master_admin_api_update_notification_settings():
                 password_hash
             FROM users
             WHERE user_id = %s
-            FOR UPDATE
+            FOR NO KEY UPDATE
             """,
             (user_id,),
         )
@@ -13387,7 +13532,7 @@ def master_admin_api_update_notification_settings():
                         EXCLUDED.system_health_alerts_enabled
                     ),
                     updated_by = EXCLUDED.updated_by,
-                    updated_at = NOW()
+                    updated_at = clock_timestamp()
                 RETURNING master_admin_notification_setting_id
                 """,
                 (
@@ -13406,6 +13551,28 @@ def master_admin_api_update_notification_settings():
             )
 
             notification_setting_id = cur.fetchone()[0]
+
+            from services.psp_master_admin_apns_preferences import (
+                cancel_disabled_category_deliveries,
+            )
+
+            cancel_disabled_category_deliveries(
+                cur=cur,
+                user_id=user_id,
+                previous=existing_settings,
+                updated={
+                    "security_alerts_enabled": security_alerts_enabled,
+                    "system_integration_alerts_enabled": (
+                        system_integration_alerts_enabled
+                    ),
+                    "account_lockout_alerts_enabled": (
+                        account_lockout_alerts_enabled
+                    ),
+                    "system_health_alerts_enabled": (
+                        system_health_alerts_enabled
+                    ),
+                },
+            )
 
             log_audit(
                 cur,
@@ -13994,6 +14161,18 @@ def master_admin_api_logout():
                     401,
                 )
             )
+
+        # Revoke associated APNs devices in the same transaction.
+        # This remains safe before the APNs migration is installed.
+        from services.psp_master_admin_apns_registration import (
+            revoke_session_devices_if_table_exists,
+        )
+
+        revoke_session_devices_if_table_exists(
+            cur=cur,
+            user_id=api_context["master_admin_user_id"],
+            session_id=api_context["master_admin_api_session_id"],
+        )
 
         conn.commit()
 
@@ -74030,7 +74209,7 @@ def my_profile():
                             EXCLUDED.system_health_alerts_enabled
                         ),
                         updated_by = EXCLUDED.updated_by,
-                        updated_at = NOW()
+                        updated_at = clock_timestamp()
                     RETURNING master_admin_notification_setting_id
                     """,
                     (
@@ -74049,6 +74228,28 @@ def my_profile():
                 )
 
                 notification_setting_id = cur.fetchone()[0]
+
+                from services.psp_master_admin_apns_preferences import (
+                    cancel_disabled_category_deliveries,
+                )
+
+                cancel_disabled_category_deliveries(
+                    cur=cur,
+                    user_id=user_id,
+                    previous=notification_settings,
+                    updated={
+                        "security_alerts_enabled": security_alerts_enabled,
+                        "system_integration_alerts_enabled": (
+                            system_integration_alerts_enabled
+                        ),
+                        "account_lockout_alerts_enabled": (
+                            account_lockout_alerts_enabled
+                        ),
+                        "system_health_alerts_enabled": (
+                            system_health_alerts_enabled
+                        ),
+                    },
+                )
 
                 log_audit(
                     cur,

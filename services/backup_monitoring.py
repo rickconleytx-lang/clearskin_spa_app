@@ -411,10 +411,17 @@ def process_backup_report(cur, *, source_key, data, now=None):
 def reserve_backup_notifications(cur, *, batch_size=20):
     """Reserve outbox notifications atomically; caller owns transaction.
 
-    Delivery remains the responsibility of the existing PSP alert worker.
-    Disabled preferences leave transitions pending without reserving sends.
+    Email/SMS delivery remains the responsibility of the existing worker.
+    Local Notification History does not require Email or SMS.
+    APNs enqueue is separately configuration and preference gated.
+    Disabled alert categories leave transitions pending.
     """
     import hashlib
+    import os
+
+    history_enabled = os.environ.get(
+        "PSP_APNS_API_ENVIRONMENT", ""
+    ).strip() == "local"
 
     if type(batch_size) is not int or not 1 <= batch_size <= 100:
         raise ValueError("Invalid batch size.")
@@ -440,13 +447,21 @@ def reserve_backup_notifications(cur, *, batch_size=20):
         (admin_id,),
     )
     settings = cur.fetchone()
-    if not settings or not settings[2]:
+    if settings is None:
+        if not history_enabled:
+            return {"status": "preferences_disabled", "reserved": 0}
+
+        # Match the general Local history reservation defaults.
+        # Delivery channels OFF; alert category ON.
+        settings = (False, False, True)
+
+    if not settings[2]:
         return {"status": "preferences_disabled", "reserved": 0}
     channels = [
         channel for channel, enabled
         in zip(("email", "sms"), settings[:2]) if enabled
     ]
-    if not channels:
+    if not channels and not history_enabled:
         return {"status": "channels_disabled", "reserved": 0}
 
     cur.execute(
@@ -523,6 +538,33 @@ def reserve_backup_notifications(cur, *, batch_size=20):
                 """,
                 (event_id, channel),
             )
+        # Enqueue only the newly reserved authoritative event.
+        # The protected savepoint preserves existing alert records
+        # when an isolated APNs enqueue error occurs.
+        if history_enabled:
+            from services.psp_master_admin_apns_enqueue import (
+                try_enqueue_new_alert_apns,
+            )
+
+            try_enqueue_new_alert_apns(
+                cur=cur,
+                user_id=admin_id,
+                alert_event_id=event_id,
+            )
+
+        # Match the general alert completion semantics.
+        # APNs has its own independent delivery lifecycle.
+        if not channels:
+            cur.execute(
+                """
+                UPDATE master_admin_alert_events
+                SET completed_at = COALESCE(completed_at, NOW()),
+                    updated_at = NOW()
+                WHERE master_admin_alert_event_id = %s
+                """,
+                (event_id,),
+            )
+
         cur.execute(
             """
             UPDATE master_admin_backup_notifications

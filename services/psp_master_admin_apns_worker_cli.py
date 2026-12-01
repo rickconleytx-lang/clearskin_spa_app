@@ -1,0 +1,288 @@
+"""Manually invoked Master Admin APNs sandbox worker.
+
+No Flask startup, dotenv loading, scheduling or implicit
+database configuration.
+
+Actual execution requires --execute and the existing
+explicit sandbox worker and transport environment flags.
+"""
+
+import argparse
+import json
+import os
+import re
+import sys
+
+from services.psp_master_admin_apns_worker import (
+    MAX_BATCH_SIZE,
+    apns_worker_enabled,
+    run_apns_delivery_batch,
+)
+
+
+class APNsWorkerCLIError(RuntimeError):
+    """Controlled worker entry point failure."""
+
+
+def _connect(**kwargs):
+    # Import PostgreSQL only when explicitly executing.
+    import psycopg2
+
+    return psycopg2.connect(**kwargs)
+
+
+def _database_identifier(value):
+    return (
+        type(value) is str
+        and re.fullmatch(
+            r"[A-Za-z0-9_.-]{1,63}", value
+        ) is not None
+    )
+
+
+def _absolute_path(value):
+    return (
+        type(value) is str
+        and value.startswith("/")
+        and len(value) <= 4096
+        and "\\x00" not in value
+        and "," not in value
+        and os.path.normpath(value) == value
+    )
+
+
+def load_database_factory():
+    """Require explicit local PostgreSQL connection settings.
+
+    Verify the database name, role, server address, port
+    and data directory on every new connection.
+
+    Never use the application's default DATABASE_URL.
+    """
+
+    # Prevent implicit libpq environment overrides,
+    # including alternate services, hosts and options.
+    if any(
+        name.startswith("PG")
+        for name in os.environ
+    ):
+        raise APNsWorkerCLIError(
+            "Implicit PostgreSQL configuration prohibited"
+        )
+
+    host = os.environ.get(
+        "PSP_APNS_WORKER_DB_HOST", ""
+    )
+
+    port_value = os.environ.get(
+        "PSP_APNS_WORKER_DB_PORT", ""
+    )
+
+    database = os.environ.get(
+        "PSP_APNS_WORKER_DB_NAME", ""
+    )
+
+    user = os.environ.get(
+        "PSP_APNS_WORKER_DB_USER", ""
+    )
+
+    data_directory = os.environ.get(
+        "PSP_APNS_WORKER_DB_DATA_DIRECTORY", ""
+    )
+
+    password = os.environ.get(
+        "PSP_APNS_WORKER_DB_PASSWORD", ""
+    )
+
+    is_tcp = host == "127.0.0.1"
+
+    if (
+        not (is_tcp or _absolute_path(host))
+        or not _absolute_path(data_directory)
+        or not _database_identifier(database)
+        or not _database_identifier(user)
+        or database in (
+            "postgres", "template0", "template1"
+        )
+        or re.fullmatch(
+            r"[0-9]{1,5}", port_value
+        ) is None
+        or len(password) > 4096
+    ):
+        raise APNsWorkerCLIError(
+            "Explicit local database configuration required"
+        )
+
+    port = int(port_value)
+
+    if not 1 <= port <= 65535:
+        raise APNsWorkerCLIError(
+            "Invalid local database port"
+        )
+
+    settings = {
+        "host": host,
+        "port": port,
+        "dbname": database,
+        "user": user,
+        "password": password,
+        "passfile": "/dev/null",
+        "connect_timeout": 5,
+        "application_name": "psp_master_admin_apns_worker",
+    }
+
+    if is_tcp:
+        settings["hostaddr"] = "127.0.0.1"
+
+    expected = (
+        database,
+        user,
+        data_directory,
+        str(port),
+        "127.0.0.1" if is_tcp else None,
+    )
+
+    def connection_factory():
+        conn = None
+
+        try:
+            conn = _connect(**settings)
+
+            if conn.autocommit is not False:
+                raise APNsWorkerCLIError(
+                    "Explicit database transaction required"
+                )
+
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT
+                        pg_catalog.current_database(),
+                        current_user,
+                        pg_catalog.current_setting(
+                            'data_directory'
+                        ),
+                        pg_catalog.current_setting('port'),
+                        pg_catalog.host(
+                            pg_catalog.inet_server_addr()
+                        )
+                    """
+                )
+
+                if cur.fetchone() != expected:
+                    raise APNsWorkerCLIError(
+                        "Database identity mismatch"
+                    )
+
+                cur.execute(
+                    "SET statement_timeout = '5s'"
+                )
+
+                cur.execute(
+                    "SET lock_timeout = '5s'"
+                )
+
+                cur.execute(
+                    """
+                    SET idle_in_transaction_session_timeout
+                        = '60s'
+                    """
+                )
+
+            conn.commit()
+
+            return conn
+
+        except Exception:
+            if conn is not None:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+            raise APNsWorkerCLIError(
+                "Protected local database unavailable"
+            ) from None
+
+    return connection_factory
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description=(
+            "Controlled Master Admin APNs sandbox worker"
+        ),
+        allow_abbrev=False,
+    )
+
+    parser.add_argument(
+        "--execute",
+        action="store_true",
+        help="Explicitly authorize one delivery batch",
+    )
+
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=1,
+        metavar="N",
+        help="Maximum deliveries to process (1-20)",
+    )
+
+    args = parser.parse_args(argv)
+
+    if not 1 <= args.batch_size <= MAX_BATCH_SIZE:
+        parser.error("Batch size must be between 1 and 20")
+
+    if not args.execute:
+        print(
+            json.dumps({
+                "status": "not_executed",
+                "batch_size": args.batch_size,
+            })
+        )
+
+        return 0
+
+    if not apns_worker_enabled():
+        print(
+            "STOP: APNs sandbox worker is disabled",
+            file=sys.stderr,
+        )
+
+        return 2
+
+    try:
+        factory = load_database_factory()
+
+        result = run_apns_delivery_batch(
+            connection_factory=factory,
+            batch_size=args.batch_size,
+        )
+
+        print(json.dumps(result, sort_keys=True))
+
+        if result["status"] == "complete":
+            return 0
+
+        if result["status"] == "stopped":
+            return 3
+
+        return 2
+
+    except Exception:
+        print(
+            "STOP: Controlled APNs worker failed",
+            file=sys.stderr,
+        )
+
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
