@@ -1,10 +1,10 @@
-"""Manually invoked Master Admin APNs sandbox worker.
+"""Manually invoked Master Admin APNs worker.
 
 No Flask startup, dotenv loading, scheduling or implicit
 database configuration.
 
 Actual execution requires --execute and the existing
-explicit sandbox worker and transport environment flags.
+explicit worker and transport environment flags.
 """
 
 import argparse
@@ -12,6 +12,8 @@ import json
 import os
 import re
 import sys
+
+from services.psp_master_admin_apns_environment import configured_apns_scope
 
 from services.psp_master_admin_apns_worker import (
     MAX_BATCH_SIZE,
@@ -59,6 +61,11 @@ def load_database_factory():
 
     Never use the application's default DATABASE_URL.
     """
+
+    if configured_apns_scope() != ("local", "development"):
+        raise APNsWorkerCLIError(
+            "Local database factory requires Local/development"
+        )
 
     # Prevent implicit libpq environment overrides,
     # including alternate services, hosts and options.
@@ -212,10 +219,114 @@ def load_database_factory():
     return connection_factory
 
 
+
+def load_production_database_factory():
+    """Explicit Render private-network connection, no URL fallback."""
+    if (
+        configured_apns_scope() != ("live", "production")
+        or os.environ.get("RENDER") != "true"
+        or any(name.startswith("PG") for name in os.environ)
+    ):
+        raise APNsWorkerCLIError(
+            "Explicit Render Production configuration required"
+        )
+
+    prefix = "PSP_APNS_WORKER_DB_"
+    host = os.environ.get(prefix + "HOST", "")
+    port = os.environ.get(prefix + "PORT", "")
+    database = os.environ.get(prefix + "NAME", "")
+    user = os.environ.get(prefix + "USER", "")
+    password = os.environ.get(prefix + "PASSWORD", "")
+
+    # A Render internal database hostname, not a socket, IP address,
+    # public URL, multi-host string or implicit application database.
+    if (
+        re.fullmatch(r"dpg-[a-z0-9]+(?:-[a-z0-9]+)*", host) is None
+        or len(host) > 63
+        or port != "5432"
+        or database != "clearskin_spa"
+        or not _database_identifier(user)
+        or not 0 < len(password) <= 4096
+        or "\x00" in password
+        or os.environ.get(prefix + "DATA_DIRECTORY", "")
+    ):
+        raise APNsWorkerCLIError(
+            "Invalid explicit Production database configuration"
+        )
+
+    settings = {
+        "host": host,
+        "port": 5432,
+        "dbname": database,
+        "user": user,
+        "password": password,
+        "passfile": "/dev/null",
+        "connect_timeout": 5,
+        "sslmode": "require",
+        "gssencmode": "disable",
+        "application_name": "psp_master_admin_apns_worker",
+    }
+    expected = (database, user, "5432", True, False)
+
+    def connection_factory():
+        conn = None
+        try:
+            if (
+                configured_apns_scope() != ("live", "production")
+                or os.environ.get("RENDER") != "true"
+                or any(name.startswith("PG") for name in os.environ)
+            ):
+                raise APNsWorkerCLIError("Production scope unavailable")
+
+            conn = _connect(**settings)
+            if (
+                conn.autocommit is not False
+                or conn.info.ssl_in_use is not True
+            ):
+                raise APNsWorkerCLIError("Protected connection required")
+
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT pg_catalog.current_database(), current_user,
+                           pg_catalog.current_setting('port'),
+                           pg_catalog.inet_server_addr() IS NOT NULL,
+                           pg_catalog.pg_is_in_recovery()
+                    """
+                )
+                if cur.fetchone() != expected:
+                    raise APNsWorkerCLIError("Database identity mismatch")
+
+                cur.execute("SET search_path = pg_catalog, public")
+                cur.execute("SET statement_timeout = '5s'")
+                cur.execute("SET lock_timeout = '5s'")
+                cur.execute(
+                    "SET idle_in_transaction_session_timeout = '60s'"
+                )
+
+            conn.commit()
+            return conn
+        except Exception:
+            if conn is not None:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            raise APNsWorkerCLIError(
+                "Protected Production database unavailable"
+            ) from None
+
+    return connection_factory
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description=(
-            "Controlled Master Admin APNs sandbox worker"
+            "Controlled Master Admin APNs worker"
         ),
         allow_abbrev=False,
     )
@@ -251,14 +362,17 @@ def main(argv=None):
 
     if not apns_worker_enabled():
         print(
-            "STOP: APNs sandbox worker is disabled",
+            "STOP: APNs worker is disabled",
             file=sys.stderr,
         )
 
         return 2
 
     try:
-        factory = load_database_factory()
+        if configured_apns_scope() == ("live", "production"):
+            factory = load_production_database_factory()
+        else:
+            factory = load_database_factory()
 
         result = run_apns_delivery_batch(
             connection_factory=factory,

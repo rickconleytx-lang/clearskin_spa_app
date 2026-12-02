@@ -1,4 +1,4 @@
-"""Protected Master Admin Apple APNs sandbox transport.
+"""Protected Master Admin Apple APNs environment-scoped transport.
 
 Only generic PSP notifications may be submitted.
 
@@ -12,6 +12,8 @@ credential files, retry deliveries or revoke registrations.
 import json
 import logging
 import os
+
+from services.psp_master_admin_apns_environment import configured_apns_scope
 import uuid
 
 import httpx
@@ -26,6 +28,7 @@ from services.psp_master_admin_apns_tokens import (
 
 
 APNS_HOST = "https://api.sandbox.push.apple.com"
+PRODUCTION_APNS_HOST = "https://api.push.apple.com"
 MAX_RESPONSE_BYTES = 4096
 
 TIMEOUTS = {
@@ -79,17 +82,8 @@ class APNsTransportError(ValueError):
 
 def apns_transport_enabled():
     return (
-        os.environ.get(
-            "PSP_APNS_API_ENVIRONMENT", ""
-        ).strip() == "local"
-
-        and os.environ.get(
-            "PSP_APNS_ENVIRONMENT", ""
-        ).strip() == "development"
-
-        and os.environ.get(
-            "PSP_APNS_TRANSPORT_ENABLED", ""
-        ).strip() == "1"
+        configured_apns_scope() is not None
+        and os.environ.get("PSP_APNS_TRANSPORT_ENABLED", "").strip() == "1"
     )
 
 
@@ -230,6 +224,7 @@ class APNsTransport:
                 "Provider authenticator required"
             )
 
+        self._scope = configured_apns_scope()
         self._authenticator = authenticator
         self._transport = transport
         self._closed = False
@@ -252,7 +247,11 @@ class APNsTransport:
                 "APNs transport is closed"
             )
 
-        if not apns_transport_enabled():
+        if (
+            not apns_transport_enabled()
+            or self._scope is None
+            or configured_apns_scope() != self._scope
+        ):
             raise APNsTransportError(
                 "APNs transport is disabled"
             )
@@ -277,7 +276,9 @@ class APNsTransport:
 
             request = httpx.Request(
                 "POST",
-                APNS_HOST + "/3/device/" + device_token.hex(),
+                (PRODUCTION_APNS_HOST
+                 if self._scope == ("live", "production")
+                 else APNS_HOST) + "/3/device/" + device_token.hex(),
                 headers={
                     "authorization": "bearer " + token,
                     "apns-topic": BUNDLE_IDENTIFIER,

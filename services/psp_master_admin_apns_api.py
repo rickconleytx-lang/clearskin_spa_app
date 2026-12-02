@@ -8,6 +8,10 @@ decorator and PostgreSQL connection factory.
 
 import os
 
+from services.psp_master_admin_apns_environment import (
+    configured_apns_scope,
+)
+
 from services.psp_master_admin_apns_preferences import (
     get_push_preferences,
     set_push_preference,
@@ -67,30 +71,20 @@ def create_master_admin_apns_blueprint(
         }), status
 
     def api_environment():
-        # Explicit server configuration only.
-        # Never derive authorization from a request Host header.
-        value = os.environ.get(
-            "PSP_APNS_API_ENVIRONMENT", ""
-        ).strip()
-
-        if value not in {"local", "live"}:
+        scope = configured_apns_scope()
+        if scope is None:
             raise APNsConfigurationError(
                 "APNs API environment is not configured."
             )
-
-        return value
+        return scope[0]
 
     def apns_environment():
-        value = os.environ.get(
-            "PSP_APNS_ENVIRONMENT", ""
-        ).strip()
-
-        if value not in {"development", "production"}:
+        scope = configured_apns_scope()
+        if scope is None:
             raise APNsConfigurationError(
                 "APNs provider environment is not configured."
             )
-
-        return value
+        return scope[1]
 
     def vault():
         return APNsTokenVault(
@@ -323,11 +317,7 @@ def create_master_admin_apns_blueprint(
 
 
     def preference_identity():
-        # New preference endpoints are Local-development only.
-        if (
-            api_environment() != "local"
-            or apns_environment() != "development"
-        ):
+        if configured_apns_scope() is None:
             raise APNsConfigurationError(
                 "Push preference API unavailable"
             )
@@ -358,7 +348,7 @@ def create_master_admin_apns_blueprint(
             return error("invalid_request", 400)
 
         try:
-            # Retain the existing Local-development restriction.
+            # Require an explicitly authorized environment.
             user_id, session_id = preference_identity()
 
             environment = api_environment()

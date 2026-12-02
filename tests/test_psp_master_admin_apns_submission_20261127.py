@@ -1,6 +1,7 @@
 """Offline protected APNs coordinator regression tests."""
 
 import unittest
+import os
 import uuid
 
 from types import SimpleNamespace
@@ -14,6 +15,12 @@ from services import (
 class ProtectedSubmissionTests(unittest.TestCase):
 
     def setUp(self):
+        environment = patch.dict(os.environ, {
+            "PSP_APNS_API_ENVIRONMENT": "local",
+            "PSP_APNS_ENVIRONMENT": "development",
+        }, clear=True)
+        environment.start()
+        self.addCleanup(environment.stop)
         self.conn = MagicMock()
         self.conn.autocommit = False
 
@@ -370,7 +377,8 @@ class ProtectedSubmissionTests(unittest.TestCase):
             "rejected", "Unregistered"
         )
 
-        def revoke(cur, row):
+        def revoke(cur, row, scope):
+            self.assertEqual(scope, ("local", "development"))
             self.finalize.assert_called_once()
 
             self.assertEqual(
@@ -475,6 +483,7 @@ class ProtectedSubmissionTests(unittest.TestCase):
         submission._revoke_inactive_device(
             cur,
             self.claimed,
+            ("local", "development"),
         )
 
         self.assertEqual(cur.execute.call_count, 2)
@@ -486,7 +495,7 @@ class ProtectedSubmissionTests(unittest.TestCase):
 
         self.assertEqual(
             params,
-            (77, 42, submission.BUNDLE_IDENTIFIER),
+            (77, 42, "local", "development", submission.BUNDLE_IDENTIFIER),
         )
 
         self.assertIn(
@@ -543,6 +552,7 @@ class ProtectedSubmissionTests(unittest.TestCase):
             submission._revoke_inactive_device(
                 cur,
                 self.claimed,
+                ("local", "development"),
             )
 
         self.assertEqual(cur.execute.call_count, 1)

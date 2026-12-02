@@ -1452,9 +1452,11 @@ def _reserve_master_admin_alert(
         # Email or SMS delivery being enabled.
         import os
 
-        history_enabled = os.environ.get(
-            "PSP_APNS_API_ENVIRONMENT", ""
-        ).strip() == "local"
+        from services.psp_master_admin_apns_environment import (
+            notification_history_enabled,
+        )
+
+        history_enabled = notification_history_enabled()
 
         if not channels and not history_enabled:
             conn.rollback()

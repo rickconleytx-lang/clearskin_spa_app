@@ -1,6 +1,6 @@
 """Bounded, manually invoked Master Admin APNs worker.
 
-Local development sandbox only.
+Explicit Local/development or enabled Live/production only.
 
 No automatic scheduling, Flask application initialization,
 credential-file loading or background thread creation.
@@ -9,6 +9,8 @@ The caller supplies the trusted database connection factory.
 """
 
 import os
+
+from services.psp_master_admin_apns_environment import configured_apns_scope
 
 from contextlib import closing
 
@@ -87,8 +89,8 @@ def _validate_ids(rows, limit):
     return identifiers
 
 
-def _recover_sandbox_attempts(cur, batch_size):
-    """Reconcile only stale development sandbox attempts.
+def _recover_scoped_attempts(cur, batch_size, scope):
+    """Reconcile only stale attempts in the selected scope.
 
     Unlike general ledger recovery, this worker must never
     modify attempts associated with another environment.
@@ -109,8 +111,8 @@ def _recover_sandbox_attempts(cur, batch_size):
                   statement_timestamp()
                   - (%s * INTERVAL '1 second')
               )
-              AND d.api_environment = 'local'
-              AND d.apns_environment = 'development'
+              AND d.api_environment = %s
+              AND d.apns_environment = %s
               AND d.bundle_identifier = %s
             ORDER BY l.attempted_at,
                      l.master_admin_apns_delivery_id
@@ -130,6 +132,7 @@ def _recover_sandbox_attempts(cur, batch_size):
         """,
         (
             STALE_AFTER_SECONDS,
+            *scope,
             BUNDLE_IDENTIFIER,
             batch_size,
         ),
@@ -141,7 +144,7 @@ def _recover_sandbox_attempts(cur, batch_size):
     )
 
 
-def _select_pending(cur, batch_size):
+def _select_pending(cur, batch_size, scope):
     """Select candidates without claiming or locking deliveries.
 
     The protected submission coordinator performs the actual
@@ -160,8 +163,8 @@ def _select_pending(cur, batch_size):
              l.master_admin_alert_event_id
         WHERE l.status = 'pending'
           AND l.attempt_count = 0
-          AND d.api_environment = 'local'
-          AND d.apns_environment = 'development'
+          AND d.api_environment = %s
+          AND d.apns_environment = %s
           AND d.bundle_identifier = %s
           AND e.master_admin_user_id =
               d.master_admin_user_id
@@ -172,7 +175,7 @@ def _select_pending(cur, batch_size):
                  l.master_admin_apns_delivery_id
         LIMIT %s
         """,
-        (BUNDLE_IDENTIFIER, batch_size),
+        (*scope, BUNDLE_IDENTIFIER, batch_size),
     )
 
     return _validate_ids(
@@ -182,6 +185,9 @@ def _select_pending(cur, batch_size):
 
 
 def _prepare_batch(connection_factory, batch_size):
+    scope = configured_apns_scope()
+    if scope is None:
+        raise APNsWorkerError("Invalid APNs worker environment")
     with closing(connection_factory()) as conn:
 
         if getattr(conn, "autocommit", None) is not False:
@@ -191,12 +197,12 @@ def _prepare_batch(connection_factory, batch_size):
 
         try:
             with conn.cursor() as cur:
-                recovered = _recover_sandbox_attempts(
-                    cur, batch_size
+                recovered = _recover_scoped_attempts(
+                    cur, batch_size, scope
                 )
 
                 pending = _select_pending(
-                    cur, batch_size
+                    cur, batch_size, scope
                 )
 
             conn.commit()

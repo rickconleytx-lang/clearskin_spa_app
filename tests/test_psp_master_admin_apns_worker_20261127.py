@@ -271,27 +271,35 @@ class APNsWorkerTests(unittest.TestCase):
 
 class WorkerDatabaseContractTests(unittest.TestCase):
 
+    def setUp(self):
+        environment = patch.dict(os.environ, {
+            "PSP_APNS_API_ENVIRONMENT": "local",
+            "PSP_APNS_ENVIRONMENT": "development",
+        }, clear=True)
+        environment.start()
+        self.addCleanup(environment.stop)
+
     def test_recovery_is_sandbox_scoped_and_never_requeues(self):
         cur = MagicMock()
         cur.fetchall.return_value = [(91,)]
 
         self.assertEqual(
-            worker._recover_sandbox_attempts(cur, 20),
+            worker._recover_scoped_attempts(cur, 20, ("local", "development")),
             [91],
         )
 
         sql, params = cur.execute.call_args.args
         sql = " ".join(sql.split())
 
-        self.assertIn("d.api_environment = 'local'", sql)
-        self.assertIn("d.apns_environment = 'development'", sql)
+        self.assertIn("d.api_environment = %s", sql)
+        self.assertIn("d.apns_environment = %s", sql)
         self.assertIn("FOR UPDATE OF l SKIP LOCKED", sql)
         self.assertIn("SET status = 'uncertain'", sql)
         self.assertNotIn("SET status = 'pending'", sql)
 
         self.assertEqual(
             params,
-            (900, worker.BUNDLE_IDENTIFIER, 20),
+            (900, "local", "development", worker.BUNDLE_IDENTIFIER, 20),
         )
 
     def test_pending_selection_is_bounded_and_owner_scoped(self):
@@ -299,7 +307,7 @@ class WorkerDatabaseContractTests(unittest.TestCase):
         cur.fetchall.return_value = [(101,), (102,)]
 
         self.assertEqual(
-            worker._select_pending(cur, 2),
+            worker._select_pending(cur, 2, ("local", "development")),
             [101, 102],
         )
 
@@ -308,8 +316,8 @@ class WorkerDatabaseContractTests(unittest.TestCase):
 
         self.assertIn("l.status = 'pending'", sql)
         self.assertIn("l.attempt_count = 0", sql)
-        self.assertIn("d.api_environment = 'local'", sql)
-        self.assertIn("d.apns_environment = 'development'", sql)
+        self.assertIn("d.api_environment = %s", sql)
+        self.assertIn("d.apns_environment = %s", sql)
 
         self.assertIn(
             "e.master_admin_user_id = d.master_admin_user_id",
@@ -322,7 +330,7 @@ class WorkerDatabaseContractTests(unittest.TestCase):
 
         self.assertEqual(
             params,
-            (worker.BUNDLE_IDENTIFIER, 2),
+            ("local", "development", worker.BUNDLE_IDENTIFIER, 2),
         )
 
     def test_malformed_or_duplicate_selection_fails_closed(self):

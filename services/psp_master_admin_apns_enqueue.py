@@ -9,6 +9,8 @@ that creates the authoritative alert event.
 
 import os
 
+from services.psp_master_admin_apns_environment import configured_apns_scope
+
 from services.psp_master_admin_apns_delivery_eligibility import (
     lock_apns_delivery_account,
 )
@@ -25,18 +27,9 @@ class APNsEnqueueError(ValueError):
 
 
 def apns_enqueue_enabled():
-    """Require explicit Local-development configuration."""
-
     return (
-        os.environ.get(
-            "PSP_APNS_API_ENVIRONMENT", ""
-        ).strip() == "local"
-        and os.environ.get(
-            "PSP_APNS_ENVIRONMENT", ""
-        ).strip() == "development"
-        and os.environ.get(
-            "PSP_APNS_ENQUEUE_ENABLED", ""
-        ).strip() == "1"
+        configured_apns_scope() is not None
+        and os.environ.get("PSP_APNS_ENQUEUE_ENABLED", "").strip() == "1"
     )
 
 
@@ -52,7 +45,8 @@ def enqueue_new_alert_apns(*, cur, user_id, alert_event_id):
     so the caller can roll back the enqueue operation safely.
     """
 
-    if not apns_enqueue_enabled():
+    scope = configured_apns_scope()
+    if scope is None or not apns_enqueue_enabled():
         return 0
 
     if (
@@ -116,8 +110,8 @@ def enqueue_new_alert_apns(*, cur, user_id, alert_event_id):
         cur=cur,
         user_id=user_id,
         alert_category=category,
-        api_environment="local",
-        apns_environment="development",
+        api_environment=scope[0],
+        apns_environment=scope[1],
         bundle_identifier=BUNDLE,
     )
 

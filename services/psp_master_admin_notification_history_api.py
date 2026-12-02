@@ -6,7 +6,9 @@ Initial development is restricted to the configured Local
 environment. No notification delivery is performed here.
 """
 
-import os
+from services.psp_master_admin_apns_environment import (
+    notification_history_enabled,
+)
 from services.psp_master_admin_session_authorization import (
     lock_authorized_session,
 )
@@ -75,13 +77,8 @@ def create_master_admin_notification_history_blueprint(
 
         return user_id
 
-    def local_environment_enabled():
-        return os.environ.get(
-            "PSP_APNS_API_ENVIRONMENT", ""
-        ).strip() == "local"
-
     def execute(operation):
-        if not local_environment_enabled():
+        if not notification_history_enabled():
             return error("notifications_unavailable", 503)
 
         user_id = authenticated_identity()

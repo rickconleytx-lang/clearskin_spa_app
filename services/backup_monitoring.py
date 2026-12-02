@@ -419,9 +419,11 @@ def reserve_backup_notifications(cur, *, batch_size=20):
     import hashlib
     import os
 
-    history_enabled = os.environ.get(
-        "PSP_APNS_API_ENVIRONMENT", ""
-    ).strip() == "local"
+    from services.psp_master_admin_apns_environment import (
+        notification_history_enabled,
+    )
+
+    history_enabled = notification_history_enabled()
 
     if type(batch_size) is not int or not 1 <= batch_size <= 100:
         raise ValueError("Invalid batch size.")

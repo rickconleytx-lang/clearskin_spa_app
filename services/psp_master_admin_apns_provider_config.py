@@ -1,4 +1,4 @@
-"""Explicit, sandbox-only APNs provider configuration.
+"""Explicit, environment-scoped APNs provider configuration.
 
 Secrets are obtained from the worker's environment only.
 

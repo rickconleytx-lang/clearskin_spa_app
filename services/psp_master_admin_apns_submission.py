@@ -1,6 +1,6 @@
 """Protected single-attempt Master Admin APNs submission.
 
-Development sandbox only.
+Explicit Local/development or enabled Live/production only.
 
 The caller supplies a validated, worker-owned provider context
 and a trusted transaction-enabled PostgreSQL connection factory.
@@ -10,8 +10,10 @@ No worker, scheduler or application route is started here.
 
 import uuid
 
+from services.psp_master_admin_apns_environment import configured_apns_scope
+
 from services.psp_master_admin_apns_simulated_submission import (
-    _locked_delivery,
+    _locked_delivery as _lock_delivery_record,
 )
 
 from services.psp_master_admin_apns_push_authorization import (
@@ -51,13 +53,45 @@ SAFE_REASONS = KNOWN_REASONS | {
 }
 
 
-def _candidate(cur, row):
+def _locked_delivery(cur, delivery_id, scope):
+    """Reject foreign scope/test records before any ledger mutation.
+
+    The existing coordinator obtains account, event and ledger locks.
+    Retain these and the device lock through claim or submission.
+    """
+    row = _lock_delivery_record(cur, delivery_id)
+    if row is None:
+        return None
+    cur.execute(
+        """
+        SELECT d.master_admin_apns_device_id
+        FROM public.master_admin_apns_devices d
+        JOIN public.master_admin_apns_deliveries l
+          ON l.master_admin_apns_device_id = d.master_admin_apns_device_id
+        JOIN public.master_admin_alert_events e
+          ON e.master_admin_alert_event_id = l.master_admin_alert_event_id
+        WHERE l.master_admin_apns_delivery_id = %s
+          AND d.master_admin_apns_device_id = %s
+          AND d.master_admin_user_id = %s
+          AND e.master_admin_user_id = d.master_admin_user_id
+          AND d.api_environment = %s
+          AND d.apns_environment = %s
+          AND d.bundle_identifier = %s
+          AND RIGHT(COALESCE(e.source_related_type, ''), 5) <> '_test'
+        FOR UPDATE OF d
+        """,
+        (delivery_id, row[2], row[3], *scope, BUNDLE_IDENTIFIER),
+    )
+    return row if cur.fetchone() == (row[2],) else None
+
+
+def _candidate(cur, row, scope):
     candidates = select_push_authorized_apns_devices(
         cur=cur,
         user_id=row[3],
         alert_category=row[4],
-        api_environment="local",
-        apns_environment="development",
+        api_environment=scope[0],
+        apns_environment=scope[1],
         bundle_identifier=BUNDLE_IDENTIFIER,
     )
 
@@ -91,8 +125,8 @@ def _candidate(cur, row):
     candidate = matches[0]
 
     if (
-        candidate.get("api_environment") != "local"
-        or candidate.get("apns_environment") != "development"
+        candidate.get("api_environment") != scope[0]
+        or candidate.get("apns_environment") != scope[1]
         or candidate.get("bundle_identifier")
             != BUNDLE_IDENTIFIER
     ):
@@ -175,7 +209,7 @@ def _finalize(cur, delivery_id, request_id, state, reason):
     )
 
 
-def _revoke_inactive_device(cur, row):
+def _revoke_inactive_device(cur, row, scope):
     """Revoke only the locked registration used for submission.
 
     Preserve other devices, account preferences and alert history.
@@ -196,14 +230,14 @@ def _revoke_inactive_device(cur, row):
             updated_at = clock_timestamp()
         WHERE master_admin_apns_device_id = %s
           AND master_admin_user_id = %s
-          AND api_environment = 'local'
-          AND apns_environment = 'development'
+          AND api_environment = %s
+          AND apns_environment = %s
           AND bundle_identifier = %s
           AND push_enabled = TRUE
           AND revoked_at IS NULL
         RETURNING master_admin_apns_device_id
         """,
-        (device_id, user_id, BUNDLE_IDENTIFIER),
+        (device_id, user_id, *scope, BUNDLE_IDENTIFIER),
         device_id,
     )
 
@@ -264,7 +298,8 @@ def submit_apns_delivery(
     never be automatically retried.
     """
 
-    if not apns_transport_enabled():
+    scope = configured_apns_scope()
+    if scope is None or not apns_transport_enabled():
         return {
             "status": "disabled",
             "submitted": False,
@@ -304,7 +339,7 @@ def submit_apns_delivery(
         # PHASE 1: durably claim exactly one attempt.
         with conn.cursor() as cur:
 
-            row = _locked_delivery(cur, delivery_id)
+            row = _locked_delivery(cur, delivery_id, scope)
 
             if row is None:
                 conn.rollback()
@@ -322,7 +357,7 @@ def submit_apns_delivery(
                     "submitted": False,
                 }
 
-            if _candidate(cur, row) is None:
+            if _candidate(cur, row, scope) is None:
                 _skip(cur, delivery_id)
                 conn.commit()
 
@@ -340,7 +375,7 @@ def submit_apns_delivery(
         # PHASE 2: obtain fresh authorization under locks.
         with conn.cursor() as cur:
 
-            current = _locked_delivery(cur, delivery_id)
+            current = _locked_delivery(cur, delivery_id, scope)
 
             if (
                 current is None
@@ -367,12 +402,13 @@ def submit_apns_delivery(
 
             submitted = False
 
-            if not apns_transport_enabled():
+            if (not apns_transport_enabled()
+                    or configured_apns_scope() != scope):
                 state = "uncertain"
                 reason = "TransportDisabled"
 
             else:
-                candidate = _candidate(cur, current)
+                candidate = _candidate(cur, current, scope)
 
                 if candidate is None:
                     state = "uncertain"
@@ -390,8 +426,8 @@ def submit_apns_delivery(
                             installation_id=(
                                 candidate["installation_id"]
                             ),
-                            api_environment="local",
-                            apns_environment="development",
+                            api_environment=scope[0],
+                            apns_environment=scope[1],
                         )
 
                     except Exception:
@@ -438,7 +474,7 @@ def submit_apns_delivery(
                     "Unregistered", "ExpiredToken"
                 }
             ):
-                _revoke_inactive_device(cur, current)
+                _revoke_inactive_device(cur, current, scope)
 
         conn.commit()
 
