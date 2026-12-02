@@ -577,4 +577,164 @@ def create_master_admin_apns_blueprint(
             "preferences": result["preferences"],
         }), 200
 
+    @bp.route("/test", methods=["POST"])
+    @auth_required
+    def request_apns_test():
+        """Reserve an explicitly requested, device-specific test.
+
+        This endpoint never contacts Apple and never sends
+        Email or SMS notifications.
+        """
+
+        from services.psp_master_admin_apns_test import (
+            apns_test_enabled,
+            reserve_apns_test,
+        )
+
+        from services.psp_master_admin_apns_tokens import (
+            normalize_installation_id,
+        )
+
+        if (
+            request.args
+            or request.content_length is None
+            or request.content_length <= 0
+            or request.headers.get("Transfer-Encoding")
+        ):
+            return error("invalid_request", 400)
+
+        if request.content_length > 1024:
+            return error("invalid_request", 413)
+
+        payload = request.get_json(silent=True)
+
+        if (
+            not isinstance(payload, dict)
+            or set(payload) != {
+                "installation_id",
+                "request_id",
+            }
+        ):
+            return error("invalid_request", 400)
+
+        if not apns_test_enabled():
+            return error("apns_test_disabled", 503)
+
+        try:
+            user_id, session_id = preference_identity()
+
+            installation = normalize_installation_id(
+                payload["installation_id"]
+            )
+
+            request_id = normalize_installation_id(
+                payload["request_id"]
+            )
+
+        except APNsConfigurationError:
+            return error("apns_not_configured", 503)
+
+        except APNsTokenError:
+            return error("invalid_request", 400)
+
+        except (APNsRegistrationError, KeyError, TypeError):
+            return error("session_invalid", 401)
+
+        def reserve_test_operation(cur):
+            result = reserve_apns_test(
+                cur=cur,
+                user_id=user_id,
+                session_id=session_id,
+                inactivity_minutes=session_inactivity_minutes,
+                installation_id=installation,
+                request_id=request_id,
+            )
+
+            if not isinstance(result, dict):
+                raise ValueError("Invalid test reservation result")
+
+            status = result.get("status")
+
+            if type(status) is not str:
+                raise ValueError("Invalid test reservation status")
+
+            if status in {"reserved", "already_reserved"}:
+                for field in ("notification_id", "delivery_id"):
+                    value = result.get(field)
+
+                    if (
+                        type(value) is not int
+                        or not 0 < value <= 9223372036854775807
+                    ):
+                        raise ValueError(
+                            "Invalid test reservation identifier"
+                        )
+
+                delivery_status = result.get("delivery_status")
+
+                if (
+                    type(delivery_status) is not str
+                    or not delivery_status.strip()
+                    or (
+                        status == "reserved"
+                        and delivery_status != "pending"
+                    )
+                ):
+                    raise ValueError(
+                        "Invalid test delivery status"
+                    )
+
+            elif status not in {
+                "disabled",
+                "session_invalid",
+                "device_unavailable",
+                "test_already_pending",
+                "cooldown_active",
+            }:
+                raise ValueError("Unexpected test reservation status")
+
+            return result
+
+        result, failure = execute_transaction(
+            user_id=user_id,
+            session_id=session_id,
+            account_write=True,
+            operation=reserve_test_operation,
+        )
+
+        if failure == "session_invalid":
+            return error("session_invalid", 401)
+
+        if failure or not isinstance(result, dict):
+            return error("apns_test_unavailable", 503)
+
+        status = result.get("status")
+
+        if status == "disabled":
+            return error("apns_test_disabled", 503)
+
+        if status == "session_invalid":
+            return error("session_invalid", 401)
+
+        if status == "device_unavailable":
+            return error("device_unavailable", 409)
+
+        if status == "test_already_pending":
+            return error("test_already_pending", 409)
+
+        if status == "cooldown_active":
+            return error("test_cooldown_active", 429)
+
+        if status not in {"reserved", "already_reserved"}:
+            return error("apns_test_unavailable", 503)
+
+        return jsonify({
+            "success": True,
+            "status": status,
+            "notification_id": result["notification_id"],
+            "delivery_id": result["delivery_id"],
+            "delivery_status": result["delivery_status"],
+        }), 202 if status == "reserved" else 200
+
+
     return bp

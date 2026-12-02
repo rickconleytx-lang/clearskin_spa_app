@@ -348,5 +348,319 @@ class WorkerCLITests(unittest.TestCase):
         self.run.assert_called_once()
 
 
+
+
+class TargetedWorkerCLITests(unittest.TestCase):
+
+    ARGS = [
+        "--test-delivery-id", "55",
+        "--test-notification-id", "123",
+        "--test-owner-id", "42",
+        "--test-device-id", "77",
+    ]
+
+    def setUp(self):
+        environment = patch.dict(
+            os.environ,
+            {
+                "PSP_APNS_API_ENVIRONMENT": "local",
+                "PSP_APNS_ENVIRONMENT": "development",
+                "PSP_APNS_LIVE_ENABLED": "0",
+                "PSP_APNS_TEST_ENABLED": "1",
+                "PSP_APNS_TRANSPORT_ENABLED": "1",
+                "PSP_APNS_ENQUEUE_ENABLED": "0",
+                "PSP_APNS_WORKER_ENABLED": "0",
+            },
+            clear=True,
+        )
+
+        environment.start()
+        self.addCleanup(environment.stop)
+
+        self.provider = MagicMock()
+        self.provider.__enter__.return_value = self.provider
+
+        self.local = self.start_patch(
+            "load_database_factory",
+            return_value=MagicMock(),
+        )
+
+        self.live = self.start_patch(
+            "load_production_database_factory",
+            return_value=MagicMock(),
+        )
+
+        self.loader = self.start_patch(
+            "load_apns_provider_context",
+            return_value=self.provider,
+        )
+
+        self.submit = self.start_patch(
+            "submit_apns_delivery",
+            return_value={
+                "status": "accepted",
+                "submitted": True,
+            },
+        )
+
+        self.batch = self.start_patch(
+            "run_apns_delivery_batch",
+            side_effect=AssertionError(
+                "General batch execution prohibited"
+            ),
+        )
+
+        self.connector = self.start_patch(
+            "_connect",
+            side_effect=AssertionError(
+                "Actual database connection prohibited"
+            ),
+        )
+
+    def start_patch(self, name, **kwargs):
+        patcher = patch.object(cli, name, **kwargs)
+
+        result = patcher.start()
+        self.addCleanup(patcher.stop)
+
+        return result
+
+    def invoke(self, args):
+        output = io.StringIO()
+        errors = io.StringIO()
+
+        with redirect_stdout(output), redirect_stderr(errors):
+            code = cli.main(args)
+
+        return code, output.getvalue(), errors.getvalue()
+
+    def execute(self):
+        return self.invoke([
+            "--execute", *self.ARGS
+        ])
+
+    def assert_no_operations(self):
+        self.local.assert_not_called()
+        self.live.assert_not_called()
+        self.loader.assert_not_called()
+        self.submit.assert_not_called()
+        self.batch.assert_not_called()
+        self.connector.assert_not_called()
+
+    def test_targeted_dry_run_never_loads_provider_or_database(self):
+        code, output, errors = self.invoke(self.ARGS)
+
+        self.assertEqual(code, 0)
+        self.assertIn("not_executed", output)
+        self.assertIn("targeted_test", output)
+        self.assertEqual(errors, "")
+
+        self.assert_no_operations()
+
+    def test_targeted_partial_and_mixed_arguments_rejected(self):
+        invalid_arguments = [
+            ["--test-delivery-id", "55"],
+            self.ARGS[:-2],
+            [*self.ARGS, "--batch-size", "1"],
+        ]
+
+        for arguments in invalid_arguments:
+            with self.subTest(arguments=arguments):
+                with self.assertRaises(SystemExit) as error:
+                    self.invoke(["--execute", *arguments])
+
+                self.assertEqual(error.exception.code, 2)
+
+        self.assert_no_operations()
+
+    def test_targeted_invalid_identifiers_rejected(self):
+        for index, value in (
+            (1, "0"),
+            (1, "-1"),
+            (1, "9223372036854775808"),
+            (3, "invalid"),
+            (5, "2147483648"),
+            (7, "0"),
+        ):
+            arguments = list(self.ARGS)
+            arguments[index] = value
+
+            with self.subTest(index=index, value=value):
+                with self.assertRaises(SystemExit):
+                    self.invoke(["--execute", *arguments])
+
+        self.assert_no_operations()
+
+    def test_targeted_activation_requires_all_controls(self):
+        for name, value in (
+            ("PSP_APNS_TEST_ENABLED", "0"),
+            ("PSP_APNS_TRANSPORT_ENABLED", "0"),
+            ("PSP_APNS_ENQUEUE_ENABLED", "1"),
+            ("PSP_APNS_ENQUEUE_ENABLED", ""),
+            ("PSP_APNS_WORKER_ENABLED", "1"),
+            ("PSP_APNS_WORKER_ENABLED", ""),
+            ("PSP_APNS_API_ENVIRONMENT", ""),
+        ):
+            with self.subTest(name=name, value=value):
+                with patch.dict(os.environ, {name: value}):
+                    code, _, errors = self.execute()
+
+                    self.assertEqual(code, 2)
+                    self.assertIn("disabled", errors)
+
+        self.assert_no_operations()
+
+    def test_targeted_local_submission_uses_exact_identifiers(self):
+        code, output, errors = self.execute()
+
+        self.assertEqual(code, 0)
+        self.assertIn("accepted", output)
+        self.assertEqual(errors, "")
+
+        self.local.assert_called_once_with()
+        self.live.assert_not_called()
+        self.loader.assert_called_once_with()
+
+        self.submit.assert_called_once_with(
+            connection_factory=self.local.return_value,
+            provider=self.provider,
+            delivery_id=55,
+            test_target=(42, 123, 77),
+        )
+
+        self.provider.__enter__.assert_called_once()
+        self.provider.__exit__.assert_called_once()
+        self.batch.assert_not_called()
+        self.connector.assert_not_called()
+
+    def test_targeted_production_requires_master_gate(self):
+        with patch.dict(
+            os.environ,
+            {
+                "PSP_APNS_API_ENVIRONMENT": "live",
+                "PSP_APNS_ENVIRONMENT": "production",
+                "PSP_APNS_LIVE_ENABLED": "0",
+                "RENDER": "true",
+            },
+        ):
+            code, _, _ = self.execute()
+            self.assertEqual(code, 2)
+
+            self.assert_no_operations()
+
+            with patch.dict(
+                os.environ,
+                {"PSP_APNS_LIVE_ENABLED": "1"},
+            ):
+                code, output, _ = self.execute()
+
+                self.assertEqual(code, 0)
+                self.assertIn("accepted", output)
+
+        self.live.assert_called_once_with()
+        self.local.assert_not_called()
+
+        self.submit.assert_called_once_with(
+            connection_factory=self.live.return_value,
+            provider=self.provider,
+            delivery_id=55,
+            test_target=(42, 123, 77),
+        )
+
+        self.batch.assert_not_called()
+        self.connector.assert_not_called()
+
+    def test_targeted_missing_provider_never_submits(self):
+        self.loader.return_value = None
+
+        code, output, errors = self.execute()
+
+        self.assertEqual(code, 2)
+        self.assertEqual(output, "")
+        self.assertIn("failed", errors)
+
+        self.submit.assert_not_called()
+        self.batch.assert_not_called()
+        self.connector.assert_not_called()
+
+    def test_targeted_gate_withdrawal_after_provider_load(self):
+        def load():
+            os.environ["PSP_APNS_WORKER_ENABLED"] = "1"
+            return self.provider
+
+        self.loader.side_effect = load
+
+        code, _, _ = self.execute()
+
+        self.assertEqual(code, 2)
+
+        self.provider.__exit__.assert_called_once()
+        self.submit.assert_not_called()
+        self.batch.assert_not_called()
+
+    def test_targeted_outcomes_use_controlled_exit_statuses(self):
+        for status, submitted, expected_code in (
+            ("accepted", True, 0),
+            ("rejected", True, 3),
+            ("uncertain", False, 3),
+            ("uncertain", True, 3),
+            ("skipped", False, 2),
+            ("disabled", False, 2),
+            ("not_found", False, 2),
+            ("not_pending", False, 2),
+        ):
+            with self.subTest(
+                status=status,
+                submitted=submitted,
+            ):
+                self.submit.return_value = {
+                    "status": status,
+                    "submitted": submitted,
+                }
+
+                code, output, errors = self.execute()
+
+                self.assertEqual(code, expected_code)
+                self.assertIn(status, output)
+                self.assertEqual(errors, "")
+
+        self.batch.assert_not_called()
+        self.connector.assert_not_called()
+
+    def test_targeted_invalid_results_and_exceptions_sanitized(self):
+        for result in (
+            None,
+            {},
+            {"status": "synthetic-secret", "submitted": True},
+            {"status": "accepted", "submitted": False},
+            {"status": "skipped", "submitted": True},
+            {"status": "accepted", "submitted": 1},
+        ):
+            with self.subTest(result=result):
+                self.submit.return_value = result
+
+                code, output, errors = self.execute()
+
+                self.assertEqual(code, 2)
+                self.assertEqual(output, "")
+                self.assertNotIn("synthetic-secret", errors)
+
+        self.submit.side_effect = RuntimeError(
+            "synthetic-private-provider-key"
+        )
+
+        code, output, errors = self.execute()
+
+        self.assertEqual(code, 2)
+        self.assertEqual(output, "")
+        self.assertNotIn(
+            "synthetic-private-provider-key", errors
+        )
+
+        self.batch.assert_not_called()
+        self.connector.assert_not_called()
+
+
+
 if __name__ == "__main__":
     unittest.main()

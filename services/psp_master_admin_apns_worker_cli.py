@@ -3,8 +3,8 @@
 No Flask startup, dotenv loading, scheduling or implicit
 database configuration.
 
-Actual execution requires --execute and the existing
-explicit worker and transport environment flags.
+Actual execution requires --execute and explicit activation.
+Targeted test execution excludes general batch processing.
 """
 
 import argparse
@@ -19,6 +19,16 @@ from services.psp_master_admin_apns_worker import (
     MAX_BATCH_SIZE,
     apns_worker_enabled,
     run_apns_delivery_batch,
+)
+
+
+from services.psp_master_admin_apns_provider_config import (
+    load_apns_provider_context,
+)
+
+from services.psp_master_admin_apns_submission import (
+    submit_apns_delivery,
+    targeted_test_enabled,
 )
 
 
@@ -328,6 +338,122 @@ def load_production_database_factory():
     return connection_factory
 
 
+def _execute_targeted_test(args):
+    """Execute one explicitly identified dedicated test delivery."""
+
+    scope = configured_apns_scope()
+
+    if scope is None or not targeted_test_enabled():
+        print(
+            "STOP: Targeted APNs test execution is disabled",
+            file=sys.stderr,
+        )
+        return 2
+
+    try:
+        if scope == ("live", "production"):
+            factory = load_production_database_factory()
+
+        elif scope == ("local", "development"):
+            factory = load_database_factory()
+
+        else:
+            raise APNsWorkerCLIError("Invalid targeted scope")
+
+        if (
+            not targeted_test_enabled()
+            or configured_apns_scope() != scope
+        ):
+            raise APNsWorkerCLIError(
+                "Targeted execution authorization withdrawn"
+            )
+
+        provider = load_apns_provider_context()
+
+        if provider is None:
+            raise APNsWorkerCLIError(
+                "Protected provider unavailable"
+            )
+
+        with provider:
+            if (
+                not targeted_test_enabled()
+                or configured_apns_scope() != scope
+            ):
+                raise APNsWorkerCLIError(
+                    "Targeted execution authorization withdrawn"
+                )
+
+            result = submit_apns_delivery(
+                connection_factory=factory,
+                provider=provider,
+                delivery_id=args.test_delivery_id,
+                test_target=(
+                    args.test_owner_id,
+                    args.test_notification_id,
+                    args.test_device_id,
+                ),
+            )
+
+        if not isinstance(result, dict):
+            raise APNsWorkerCLIError(
+                "Invalid targeted submission outcome"
+            )
+
+        status = result.get("status")
+        submitted = result.get("submitted")
+
+        if (
+            type(status) is not str
+            or type(submitted) is not bool
+            or status not in {
+                "accepted",
+                "rejected",
+                "uncertain",
+                "skipped",
+                "disabled",
+                "not_found",
+                "not_pending",
+            }
+            or (
+                status in {"accepted", "rejected"}
+                and not submitted
+            )
+            or (
+                status in {
+                    "skipped", "disabled",
+                    "not_found", "not_pending",
+                }
+                and submitted
+            )
+        ):
+            raise APNsWorkerCLIError(
+                "Invalid targeted submission outcome"
+            )
+
+        # Emit only a fixed, sanitized result structure.
+        print(json.dumps({
+            "mode": "targeted_test",
+            "status": status,
+            "submitted": submitted,
+        }, sort_keys=True))
+
+        if status == "accepted":
+            return 0
+
+        if status in {"rejected", "uncertain"}:
+            return 3
+
+        return 2
+
+    except Exception:
+        print(
+            "STOP: Controlled targeted APNs test failed",
+            file=sys.stderr,
+        )
+        return 2
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description=(
@@ -339,18 +465,82 @@ def main(argv=None):
     parser.add_argument(
         "--execute",
         action="store_true",
-        help="Explicitly authorize one delivery batch",
+        help="Explicitly authorize one batch or targeted test",
     )
 
     parser.add_argument(
         "--batch-size",
         type=int,
-        default=1,
+        default=None,
         metavar="N",
         help="Maximum deliveries to process (1-20)",
     )
 
+    parser.add_argument(
+        "--test-delivery-id",
+        type=int,
+        metavar="ID",
+    )
+
+    parser.add_argument(
+        "--test-notification-id",
+        type=int,
+        metavar="ID",
+    )
+
+    parser.add_argument(
+        "--test-owner-id",
+        type=int,
+        metavar="ID",
+    )
+
+    parser.add_argument(
+        "--test-device-id",
+        type=int,
+        metavar="ID",
+    )
+
     args = parser.parse_args(argv)
+
+    target_values = (
+        args.test_delivery_id,
+        args.test_notification_id,
+        args.test_owner_id,
+        args.test_device_id,
+    )
+
+    targeted = any(
+        value is not None
+        for value in target_values
+    )
+
+    if targeted:
+        if (
+            args.batch_size is not None
+            or any(value is None for value in target_values)
+            or not all(
+                type(value) is int
+                and 0 < value <= 9223372036854775807
+                for value in target_values
+            )
+            or args.test_owner_id > 2147483647
+        ):
+            parser.error(
+                "Targeted execution requires four valid "
+                "identifiers and prohibits --batch-size"
+            )
+
+        if not args.execute:
+            print(json.dumps({
+                "status": "not_executed",
+                "mode": "targeted_test",
+            }, sort_keys=True))
+            return 0
+
+        return _execute_targeted_test(args)
+
+    if args.batch_size is None:
+        args.batch_size = 1
 
     if not 1 <= args.batch_size <= MAX_BATCH_SIZE:
         parser.error("Batch size must be between 1 and 20")

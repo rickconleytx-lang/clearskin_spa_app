@@ -26,11 +26,21 @@ def _timestamp(value):
     return value.isoformat() if value is not None else None
 
 
-# Exclude records whose source type ends in literal "_test".
+# Exclude ordinary test records. Include only the dedicated
+# APNs test category and its reserved source identity.
 # Every operation must enforce the same ownership filter.
 _OWNER_FILTER = """
     master_admin_user_id = %s
-    AND RIGHT(COALESCE(source_related_type, ''), 5) <> '_test'
+    AND (
+        (
+            alert_category <> 'push_test'
+            AND RIGHT(COALESCE(source_related_type, ''), 5) <> '_test'
+        )
+        OR (
+            alert_category = 'push_test'
+            AND source_related_type = 'master_admin_apns_push_test'
+        )
+    )
 """
 
 

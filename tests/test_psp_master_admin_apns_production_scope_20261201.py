@@ -47,7 +47,7 @@ class ProductionScopeTests(unittest.TestCase):
         sql, args = cur.execute.call_args.args
         self.assertIn("d.api_environment = %s", sql)
         self.assertIn("d.apns_environment = %s", sql)
-        self.assertEqual(args, (*SCOPE, worker.BUNDLE_IDENTIFIER, 1))
+        self.assertEqual(args, (*SCOPE, worker.BUNDLE_IDENTIFIER, False, 300, 1))
 
     def test_wrong_scope_or_test_event_never_authorized(self):
         cur = MagicMock()

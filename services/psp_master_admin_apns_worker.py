@@ -18,6 +18,11 @@ from services.psp_master_admin_apns_provider_config import (
     load_apns_provider_context,
 )
 
+from services.psp_master_admin_apns_test import (
+    TEST_EXPIRATION_SECONDS,
+    apns_test_enabled,
+)
+
 from services.psp_master_admin_apns_submission import (
     submit_apns_delivery,
 )
@@ -168,14 +173,36 @@ def _select_pending(cur, batch_size, scope):
           AND d.bundle_identifier = %s
           AND e.master_admin_user_id =
               d.master_admin_user_id
-          AND RIGHT(
-              COALESCE(e.source_related_type, ''), 5
-          ) <> '_test'
+          AND (
+              (
+                  e.alert_category <> 'push_test'
+                  AND RIGHT(
+                      COALESCE(e.source_related_type, ''), 5
+                  ) <> '_test'
+              )
+              OR (
+                  e.alert_category = 'push_test'
+                  AND e.source_related_type =
+                      'master_admin_apns_push_test'
+                  AND (
+                      %s
+                      OR e.reserved_at <=
+                          clock_timestamp()
+                          - (%s * INTERVAL '1 second')
+                  )
+              )
+          )
         ORDER BY l.created_at,
                  l.master_admin_apns_delivery_id
         LIMIT %s
         """,
-        (*scope, BUNDLE_IDENTIFIER, batch_size),
+        (
+            *scope,
+            BUNDLE_IDENTIFIER,
+            apns_test_enabled(),
+            TEST_EXPIRATION_SECONDS,
+            batch_size,
+        ),
     )
 
     return _validate_ids(

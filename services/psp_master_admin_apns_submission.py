@@ -8,6 +8,7 @@ and a trusted transaction-enabled PostgreSQL connection factory.
 No worker, scheduler or application route is started here.
 """
 
+import os
 import uuid
 
 from services.psp_master_admin_apns_environment import configured_apns_scope
@@ -18,6 +19,12 @@ from services.psp_master_admin_apns_simulated_submission import (
 
 from services.psp_master_admin_apns_push_authorization import (
     select_push_authorized_apns_devices,
+)
+
+from services.psp_master_admin_apns_test import (
+    apns_test_enabled,
+    select_test_authorized_devices,
+    test_delivery_is_fresh,
 )
 
 from services.psp_master_admin_apns_tokens import (
@@ -77,7 +84,19 @@ def _locked_delivery(cur, delivery_id, scope):
           AND d.api_environment = %s
           AND d.apns_environment = %s
           AND d.bundle_identifier = %s
-          AND RIGHT(COALESCE(e.source_related_type, ''), 5) <> '_test'
+          AND (
+              (
+                  e.alert_category <> 'push_test'
+                  AND RIGHT(
+                      COALESCE(e.source_related_type, ''), 5
+                  ) <> '_test'
+              )
+              OR (
+                  e.alert_category = 'push_test'
+                  AND e.source_related_type =
+                      'master_admin_apns_push_test'
+              )
+          )
         FOR UPDATE OF d
         """,
         (delivery_id, row[2], row[3], *scope, BUNDLE_IDENTIFIER),
@@ -86,14 +105,23 @@ def _locked_delivery(cur, delivery_id, scope):
 
 
 def _candidate(cur, row, scope):
-    candidates = select_push_authorized_apns_devices(
-        cur=cur,
-        user_id=row[3],
-        alert_category=row[4],
-        api_environment=scope[0],
-        apns_environment=scope[1],
-        bundle_identifier=BUNDLE_IDENTIFIER,
-    )
+    if row[4] == "push_test":
+        candidates = select_test_authorized_devices(
+            cur=cur,
+            user_id=row[3],
+            api_environment=scope[0],
+            apns_environment=scope[1],
+            bundle_identifier=BUNDLE_IDENTIFIER,
+        )
+    else:
+        candidates = select_push_authorized_apns_devices(
+            cur=cur,
+            user_id=row[3],
+            alert_category=row[4],
+            api_environment=scope[0],
+            apns_environment=scope[1],
+            bundle_identifier=BUNDLE_IDENTIFIER,
+        )
 
     if not isinstance(candidates, (list, tuple)):
         raise APNsSubmissionError(
@@ -157,6 +185,25 @@ def _skip(cur, delivery_id):
             updated_at = clock_timestamp()
         WHERE master_admin_apns_delivery_id = %s
           AND status = 'pending'
+        RETURNING master_admin_apns_delivery_id
+        """,
+        (delivery_id,),
+        delivery_id,
+    )
+
+
+def _skip_expired_test(cur, delivery_id):
+    _transition(
+        cur,
+        """
+        UPDATE public.master_admin_apns_deliveries
+        SET status = 'skipped',
+            provider_reason = 'TestExpired',
+            finalized_at = clock_timestamp(),
+            updated_at = clock_timestamp()
+        WHERE master_admin_apns_delivery_id = %s
+          AND status = 'pending'
+          AND attempt_count = 0
         RETURNING master_admin_apns_delivery_id
         """,
         (delivery_id,),
@@ -283,11 +330,84 @@ def _safe_outcome(result):
     return "uncertain", "InvalidProviderOutcome"
 
 
+def targeted_test_enabled():
+    """Require explicit test execution and disabled general processing."""
+
+    return (
+        configured_apns_scope() is not None
+        and apns_test_enabled()
+        and apns_transport_enabled()
+        and os.environ.get(
+            "PSP_APNS_ENQUEUE_ENABLED", ""
+        ).strip() == "0"
+        and os.environ.get(
+            "PSP_APNS_WORKER_ENABLED", ""
+        ).strip() == "0"
+    )
+
+
+def _valid_test_target(target):
+    """Validate expected owner, notification and device identifiers."""
+
+    return (
+        type(target) is tuple
+        and len(target) == 3
+        and type(target[0]) is int
+        and 0 < target[0] <= 2147483647
+        and all(
+            type(value) is int
+            and 0 < value <= 9223372036854775807
+            for value in target[1:]
+        )
+    )
+
+
+def _matches_test_target(cur, row, target):
+    """Check exact dedicated identity after existing locks are acquired."""
+
+    owner_id, notification_id, device_id = target
+
+    if (
+        row[3] != owner_id
+        or row[2] != device_id
+        or row[4] != "push_test"
+    ):
+        return False
+
+    cur.execute(
+        """
+        SELECT l.master_admin_alert_event_id
+        FROM public.master_admin_apns_deliveries l
+        JOIN public.master_admin_alert_events e
+          ON e.master_admin_alert_event_id =
+             l.master_admin_alert_event_id
+        WHERE l.master_admin_apns_delivery_id = %s
+          AND l.master_admin_alert_event_id = %s
+          AND l.master_admin_apns_device_id = %s
+          AND e.master_admin_user_id = %s
+          AND e.alert_category = 'push_test'
+          AND e.source_related_type =
+              'master_admin_apns_push_test'
+        """,
+        (row[0], notification_id, device_id, owner_id),
+    )
+
+    identity = cur.fetchone()
+
+    return (
+        isinstance(identity, tuple)
+        and len(identity) == 1
+        and type(identity[0]) is int
+        and identity[0] == notification_id
+    )
+
+
 def submit_apns_delivery(
     *,
     connection_factory,
     provider,
     delivery_id,
+    test_target=None,
 ):
     """Claim once, reauthorize, submit and finalize.
 
@@ -296,7 +416,19 @@ def submit_apns_delivery(
 
     Any committed attempt survives an exception and must
     never be automatically retried.
+
+    When test_target is supplied, it must contain the expected
+    owner, notification and device IDs. Operational deliveries
+    are excluded before any claim or provider submission.
     """
+
+    if (
+        test_target is not None
+        and not _valid_test_target(test_target)
+    ):
+        raise APNsSubmissionError(
+            "Invalid targeted test identity"
+        )
 
     scope = configured_apns_scope()
     if scope is None or not apns_transport_enabled():
@@ -326,6 +458,15 @@ def submit_apns_delivery(
             "Invalid protected submission request"
         )
 
+    if (
+        test_target is not None
+        and not targeted_test_enabled()
+    ):
+        return {
+            "status": "disabled",
+            "submitted": False,
+        }
+
     conn = None
 
     try:
@@ -349,11 +490,45 @@ def submit_apns_delivery(
                     "submitted": False,
                 }
 
+            if test_target is not None:
+                if not _matches_test_target(
+                    cur, row, test_target
+                ):
+                    conn.rollback()
+                    return {
+                        "status": "not_found",
+                        "submitted": False,
+                    }
+
+                if (
+                    not targeted_test_enabled()
+                    or configured_apns_scope() != scope
+                ):
+                    conn.rollback()
+                    return {
+                        "status": "disabled",
+                        "submitted": False,
+                    }
+
             if row[1] != "pending":
                 conn.rollback()
 
                 return {
                     "status": "not_pending",
+                    "submitted": False,
+                }
+
+            if (
+                row[4] == "push_test"
+                and not test_delivery_is_fresh(
+                    cur=cur,
+                    delivery_id=delivery_id,
+                )
+            ):
+                _skip_expired_test(cur, delivery_id)
+                conn.commit()
+                return {
+                    "status": "skipped",
                     "submitted": False,
                 }
 
@@ -363,6 +538,16 @@ def submit_apns_delivery(
 
                 return {
                     "status": "skipped",
+                    "submitted": False,
+                }
+
+            if test_target is not None and (
+                not targeted_test_enabled()
+                or configured_apns_scope() != scope
+            ):
+                conn.rollback()
+                return {
+                    "status": "disabled",
                     "submitted": False,
                 }
 
@@ -387,6 +572,16 @@ def submit_apns_delivery(
                     "Protected delivery claim changed"
                 )
 
+            if (
+                test_target is not None
+                and not _matches_test_target(
+                    cur, current, test_target
+                )
+            ):
+                raise APNsSubmissionError(
+                    "Protected targeted test identity changed"
+                )
+
             if current[1] == "uncertain":
                 conn.rollback()
 
@@ -407,12 +602,29 @@ def submit_apns_delivery(
                 state = "uncertain"
                 reason = "TransportDisabled"
 
+            elif (
+                test_target is not None
+                and not targeted_test_enabled()
+            ):
+                state = "uncertain"
+                reason = "AuthorizationWithdrawn"
+
             else:
                 candidate = _candidate(cur, current, scope)
 
                 if candidate is None:
                     state = "uncertain"
                     reason = "AuthorizationWithdrawn"
+
+                elif (
+                    current[4] == "push_test"
+                    and not test_delivery_is_fresh(
+                        cur=cur,
+                        delivery_id=delivery_id,
+                    )
+                ):
+                    state = "uncertain"
+                    reason = "TestExpired"
 
                 else:
                     try:
@@ -438,23 +650,45 @@ def submit_apns_delivery(
                         # Retain all authorization locks until
                         # the submission outcome is finalized.
                         try:
-                            submitted = True
+                            # Token verification may consume time.
+                            # Recheck targeted execution authorization
+                            # and expiration before invoking transport.
+                            if test_target is not None and (
+                                not targeted_test_enabled()
+                                or configured_apns_scope() != scope
+                            ):
+                                state = "uncertain"
+                                reason = "AuthorizationWithdrawn"
 
-                            result = provider.transport.submit(
-                                device_token=raw_token,
-                                request_id=request_id,
-                            )
+                            elif (
+                                current[4] == "push_test"
+                                and not test_delivery_is_fresh(
+                                    cur=cur,
+                                    delivery_id=delivery_id,
+                                )
+                            ):
+                                state = "uncertain"
+                                reason = "TestExpired"
 
-                            state, reason = _safe_outcome(result)
+                            else:
+                                try:
+                                    submitted = True
 
-                        except APNsTransportError:
-                            submitted = False
-                            state = "uncertain"
-                            reason = "TransportPreparationFailed"
+                                    result = provider.transport.submit(
+                                        device_token=raw_token,
+                                        request_id=request_id,
+                                    )
 
-                        except Exception:
-                            state = "uncertain"
-                            reason = "ProviderTransportError"
+                                    state, reason = _safe_outcome(result)
+
+                                except APNsTransportError:
+                                    submitted = False
+                                    state = "uncertain"
+                                    reason = "TransportPreparationFailed"
+
+                                except Exception:
+                                    state = "uncertain"
+                                    reason = "ProviderTransportError"
 
                         finally:
                             del raw_token

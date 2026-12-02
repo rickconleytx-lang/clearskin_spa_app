@@ -330,7 +330,7 @@ class WorkerDatabaseContractTests(unittest.TestCase):
 
         self.assertEqual(
             params,
-            ("local", "development", worker.BUNDLE_IDENTIFIER, 2),
+            ("local", "development", worker.BUNDLE_IDENTIFIER, False, 300, 2),
         )
 
     def test_malformed_or_duplicate_selection_fails_closed(self):
