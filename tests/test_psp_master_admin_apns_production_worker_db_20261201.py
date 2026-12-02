@@ -14,7 +14,8 @@ ENV = {
     "PSP_APNS_WORKER_DB_HOST": "dpg-synthetic123-a",
     "PSP_APNS_WORKER_DB_PORT": "5432",
     "PSP_APNS_WORKER_DB_NAME": "clearskin_spa",
-    "PSP_APNS_WORKER_DB_USER": "synthetic_role",
+    "PSP_APNS_WORKER_DB_USER": "synthetic_login",
+    "PSP_APNS_WORKER_DB_EXPECTED_ROLE": "synthetic_role",
     "PSP_APNS_WORKER_DB_PASSWORD": "synthetic-password",
 }
 
@@ -28,7 +29,7 @@ class ProductionDatabaseTests(unittest.TestCase):
         self.conn.info.ssl_in_use = True
         self.cur = self.conn.cursor.return_value.__enter__.return_value
         self.cur.fetchone.return_value = (
-            "clearskin_spa", "synthetic_role", "5432", True, False
+            "clearskin_spa", "synthetic_login", "synthetic_role", "5432", True, False
         )
         self.connect = patch.object(cli, "_connect", return_value=self.conn).start()
 
@@ -57,6 +58,9 @@ class ProductionDatabaseTests(unittest.TestCase):
             ("PSP_APNS_WORKER_DB_PORT", "55432"),
             ("PSP_APNS_WORKER_DB_NAME", "postgres"),
             ("PSP_APNS_WORKER_DB_USER", ""),
+            ("PSP_APNS_WORKER_DB_EXPECTED_ROLE", ""),
+            ("PSP_APNS_WORKER_DB_EXPECTED_ROLE", "invalid role"),
+            ("PSP_APNS_WORKER_DB_EXPECTED_ROLE", "role;invalid"),
             ("PSP_APNS_WORKER_DB_PASSWORD", ""),
             ("PSP_APNS_WORKER_DB_DATA_DIRECTORY", "/tmp/data"),
             ("PGHOSTADDR", "192.0.2.1"),
@@ -69,11 +73,12 @@ class ProductionDatabaseTests(unittest.TestCase):
 
     def test_rejects_wrong_database_identity_or_replica(self):
         for row in (
-            ("other", "synthetic_role", "5432", True, False),
-            ("clearskin_spa", "other", "5432", True, False),
-            ("clearskin_spa", "synthetic_role", "55432", True, False),
-            ("clearskin_spa", "synthetic_role", "5432", False, False),
-            ("clearskin_spa", "synthetic_role", "5432", True, True),
+            ("other", "synthetic_login", "synthetic_role", "5432", True, False),
+            ("clearskin_spa", "other", "synthetic_role", "5432", True, False),
+            ("clearskin_spa", "synthetic_login", "other", "5432", True, False),
+            ("clearskin_spa", "synthetic_login", "synthetic_role", "55432", True, False),
+            ("clearskin_spa", "synthetic_login", "synthetic_role", "5432", False, False),
+            ("clearskin_spa", "synthetic_login", "synthetic_role", "5432", True, True),
         ):
             with self.subTest(row=row):
                 self.conn.reset_mock()
@@ -83,6 +88,47 @@ class ProductionDatabaseTests(unittest.TestCase):
                 self.conn.rollback.assert_called_once()
                 self.conn.close.assert_called_once()
                 self.conn.commit.assert_not_called()
+
+    def test_login_and_effective_role_checked_independently(self):
+        self.assertIs(
+            cli.load_production_database_factory()(),
+            self.conn,
+        )
+
+        self.assertEqual(
+            self.connect.call_args.kwargs["user"],
+            "synthetic_login",
+        )
+
+        identity_query = self.cur.execute.call_args_list[0].args[0]
+
+        self.assertIn("session_user, current_user", identity_query)
+
+    def test_missing_expected_role_fails_closed(self):
+        os.environ.pop("PSP_APNS_WORKER_DB_EXPECTED_ROLE")
+
+        with self.assertRaises(cli.APNsWorkerCLIError):
+            cli.load_production_database_factory()
+
+        self.connect.assert_not_called()
+
+    def test_matching_login_and_effective_role_allowed(self):
+        with patch.dict(os.environ, {
+            "PSP_APNS_WORKER_DB_EXPECTED_ROLE": "synthetic_login",
+        }):
+            self.cur.fetchone.return_value = (
+                "clearskin_spa",
+                "synthetic_login",
+                "synthetic_login",
+                "5432",
+                True,
+                False,
+            )
+
+            self.assertIs(
+                cli.load_production_database_factory()(),
+                self.conn,
+            )
 
     def test_rejects_plaintext(self):
         self.conn.info.ssl_in_use = False

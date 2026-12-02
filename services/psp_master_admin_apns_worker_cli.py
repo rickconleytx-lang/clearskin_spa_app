@@ -236,6 +236,7 @@ def load_production_database_factory():
     port = os.environ.get(prefix + "PORT", "")
     database = os.environ.get(prefix + "NAME", "")
     user = os.environ.get(prefix + "USER", "")
+    expected_role = os.environ.get(prefix + "EXPECTED_ROLE", "")
     password = os.environ.get(prefix + "PASSWORD", "")
 
     # A Render internal database hostname, not a socket, IP address,
@@ -246,6 +247,7 @@ def load_production_database_factory():
         or port != "5432"
         or database != "clearskin_spa"
         or not _database_identifier(user)
+        or not _database_identifier(expected_role)
         or not 0 < len(password) <= 4096
         or "\x00" in password
         or os.environ.get(prefix + "DATA_DIRECTORY", "")
@@ -266,7 +268,9 @@ def load_production_database_factory():
         "gssencmode": "disable",
         "application_name": "psp_master_admin_apns_worker",
     }
-    expected = (database, user, "5432", True, False)
+    expected = (
+        database, user, expected_role, "5432", True, False
+    )
 
     def connection_factory():
         conn = None
@@ -288,7 +292,8 @@ def load_production_database_factory():
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    SELECT pg_catalog.current_database(), current_user,
+                    SELECT pg_catalog.current_database(),
+                           session_user, current_user,
                            pg_catalog.current_setting('port'),
                            pg_catalog.inet_server_addr() IS NOT NULL,
                            pg_catalog.pg_is_in_recovery()
