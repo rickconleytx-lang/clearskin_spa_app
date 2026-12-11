@@ -1607,6 +1607,8 @@ form textarea {
 
 .flash.error {
     background-color: #ffe5e5;
+    color: #8b1a1a;
+    border-color: #efb4b4;
     border-left: 5px solid #cc0000;
 }
 
@@ -1629,6 +1631,8 @@ form textarea {
 
 .flash.error {
     background-color: #ffe5e5;
+    color: #8b1a1a;
+    border-color: #efb4b4;
     border-left: 5px solid #cc0000;
 }
 

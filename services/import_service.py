@@ -189,7 +189,183 @@ def _parse_xlsx(payload):
     return rows
 
 
-def parse_import_upload(uploaded_file):
+def _parse_client_csv(payload, filename):
+
+    """Parse Client CSV data within explicit memory/work limits."""
+
+    max_cells = 1000000
+    max_record_chars = 1024 * 1024
+    max_raw_records = 100000
+
+    if (
+        not isinstance(payload, bytes)
+        or not payload
+        or len(payload) > IMPORT_MAX_BYTES
+    ):
+        raise ImportServiceError(
+            "The selected Client import file is empty or too large."
+        )
+
+    decoded = None
+
+    for encoding in ("utf-8-sig", "utf-8", "cp1252"):
+        try:
+            decoded = payload.decode(encoding)
+            break
+        except UnicodeDecodeError:
+            continue
+
+    if decoded is None:
+        raise ImportServiceError(
+            "The CSV file encoding could not be read."
+        )
+
+    if "\x00" in decoded:
+        raise ImportServiceError(
+            "The CSV file contains invalid characters."
+        )
+
+    headers = None
+    rows = []
+    raw_records = 0
+    record_chars = 0
+
+    with io.StringIO(decoded, newline="") as stream:
+
+        def bounded_lines():
+            nonlocal record_chars
+
+            while True:
+
+                remaining = max_record_chars - record_chars
+                line = stream.readline(remaining + 1)
+
+                if not line:
+                    return
+
+                record_chars += len(line)
+
+                if record_chars > max_record_chars:
+                    raise ImportServiceError(
+                        "A CSV record exceeds the permitted size."
+                    )
+
+                yield line
+
+        try:
+
+            for raw_row in csv.reader(
+                bounded_lines(),
+                strict=True,
+            ):
+
+                raw_records += 1
+                record_chars = 0
+
+                if raw_records > max_raw_records:
+                    raise ImportServiceError(
+                        "The CSV file contains too many rows, "
+                        "including blank rows."
+                    )
+
+                if len(raw_row) > IMPORT_MAX_COLUMNS:
+                    raise ImportServiceError(
+                        f"Import files may contain no more than "
+                        f"{IMPORT_MAX_COLUMNS} columns."
+                    )
+
+                values = _trim_trailing_empty([
+                    _clean_cell_value(value)
+                    for value in raw_row
+                ])
+
+                if not values:
+                    continue
+
+                if headers is None:
+                    headers = [
+                        value or f"Column {index + 1}"
+                        for index, value in enumerate(values)
+                    ]
+                    continue
+
+                if len(rows) >= IMPORT_MAX_ROWS:
+                    raise ImportServiceError(
+                        f"Import files may contain no more than "
+                        f"{IMPORT_MAX_ROWS:,} data rows."
+                    )
+
+                row_number = len(rows) + 2
+
+                if len(values) > len(headers):
+                    raise ImportServiceError(
+                        f"Row {row_number} contains more columns "
+                        "than the header row."
+                    )
+
+                if (
+                    (len(rows) + 1) * len(headers)
+                    > max_cells
+                ):
+                    raise ImportServiceError(
+                        "Client imports may contain no more than "
+                        "1,000,000 data cells, including empty cells. "
+                        "Please split the file into smaller imports."
+                    )
+
+                values.extend(
+                    [""] * (len(headers) - len(values))
+                )
+
+                rows.append({
+                    "row_number": row_number,
+                    "values": values,
+                })
+
+        except csv.Error:
+            raise ImportServiceError(
+                "The CSV file could not be parsed."
+            ) from None
+
+    if headers is None:
+        raise ImportServiceError(
+            "The import file does not contain any usable rows."
+        )
+
+    return {
+        "filename": filename,
+        "extension": "csv",
+        "headers": headers,
+        "rows": rows,
+        "row_count": len(rows),
+        "column_count": len(headers),
+    }
+
+
+
+
+def _parse_client_xlsx(payload):
+    """Parse Client Excel uploads through the isolated reader."""
+
+    from .client_xlsx_runtime import (
+        ClientXlsxReaderError,
+        read_client_xlsx_rows_isolated,
+    )
+
+    try:
+
+        return read_client_xlsx_rows_isolated(payload)
+
+    except ClientXlsxReaderError as exc:
+
+        raise ImportServiceError(str(exc)) from None
+
+
+def parse_import_upload(
+    uploaded_file,
+    *,
+    protected_client=False,
+):
     """
     Parse one CSV/XLSX upload into a generic import-table structure.
 
@@ -211,7 +387,12 @@ def parse_import_upload(uploaded_file):
     uploaded_file.stream.seek(0)
 
     if extension == "csv":
+        if protected_client:
+            return _parse_client_csv(payload, filename)
+
         raw_rows = _parse_csv(payload)
+    elif protected_client:
+        raw_rows = _parse_client_xlsx(payload)
     else:
         raw_rows = _parse_xlsx(payload)
 
@@ -1963,7 +2144,7 @@ def validate_client_import_row(
             )
         except ImportServiceError as exc:
             errors.append(
-                str(exc)
+                "Birth Date is not valid."
             )
             normalized["birth_date"] = (
                 birth_date
@@ -1991,7 +2172,7 @@ def validate_client_import_row(
             )
         except ImportServiceError as exc:
             errors.append(
-                str(exc)
+                f"{field_key} requires a valid Yes or No value."
             )
             normalized[field_key] = str(
                 row_data.get(field_key) or ""
@@ -2011,7 +2192,7 @@ def validate_client_import_row(
                 )
             except ImportServiceError as exc:
                 errors.append(
-                    str(exc)
+                    "Last Facial Date is not valid."
                 )
                 normalized["last_facial_date"] = (
                     last_facial_date
@@ -2038,7 +2219,7 @@ def validate_client_import_row(
         )
     except ImportServiceError as exc:
         errors.append(
-            str(exc)
+            "Active Client requires a valid Yes or No value."
         )
         normalized["active_client"] = True
 
@@ -3955,12 +4136,12 @@ def validate_client_import_workspace_dropdowns(
                 )
             elif len(matches) > 1:
                 errors.append(
-                    f"{field_label} value '{raw_value}' matches "
+                    f"{field_label} matches "
                     "more than one active option."
                 )
             else:
                 errors.append(
-                    f"{field_label} value '{raw_value}' does "
+                    f"{field_label} does "
                     "not match an active dropdown option."
                 )
 
@@ -5477,29 +5658,120 @@ def create_import_run(
         options or {}
     )
 
-    parsed = parse_import_upload(
-        uploaded_file
+    protected_client_import = (
+        profile["entity_type"] == "clients"
     )
 
-    uploaded_file.stream.seek(0)
-    payload = uploaded_file.stream.read()
-    uploaded_file.stream.seek(0)
+    def prepare_upload():
+        if profile["entity_type"] == "clients":
 
-    source_size_bytes = len(payload)
+            parsed = parse_import_upload(
+                uploaded_file,
+                protected_client=True,
+            )
 
-    if source_size_bytes <= 0:
-        raise ImportServiceError(
-            "The selected import file is empty."
-        )
+        else:
 
-    source_sha256 = hashlib.sha256(
-        payload
-    ).hexdigest()
+            parsed = parse_import_upload(
+                uploaded_file
+            )
 
-    conn = get_db_connection()
-    cur = conn.cursor()
+        uploaded_file.stream.seek(0)
+        payload = uploaded_file.stream.read()
+        uploaded_file.stream.seek(0)
+
+        source_size_bytes = len(payload)
+
+        if source_size_bytes <= 0:
+            raise ImportServiceError(
+                "The selected import file is empty."
+            )
+
+        source_sha256 = hashlib.sha256(
+            payload
+        ).hexdigest()
+
+        return parsed, source_size_bytes, source_sha256
+
+    if not protected_client_import:
+        parsed, source_size_bytes, source_sha256 = prepare_upload()
+
+    conn = None
+    cur = None
+
+    def cleanup(action, operation):
+        """Preserve protected import outcomes during cleanup."""
+
+        if not protected_client_import:
+            action()
+            return
+
+        try:
+            action()
+
+        except Exception:
+            # Never log database exception details, uploaded
+            # values, encryption keys, or connection settings.
+            import logging
+
+            try:
+                logging.getLogger(
+                    "psp.client_import"
+                ).warning(
+                    "Protected Client import cleanup failed: %s",
+                    operation,
+                )
+            except Exception:
+                # A logging failure must not prevent the
+                # remaining connection cleanup.
+                pass
 
     try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+
+        if protected_client_import:
+            from services.client_import_admission import (
+                ClientImportBusyError,
+                acquire_client_import_reservation,
+            )
+
+            try:
+                acquire_client_import_reservation(conn, cur)
+            except ClientImportBusyError as exc:
+                raise ImportServiceError(str(exc)) from None
+
+            parsed, source_size_bytes, source_sha256 = prepare_upload()
+
+        encryption_config = None
+
+        if protected_client_import:
+
+            import os
+
+            from services.client_field_crypto import (
+                ClientFieldCryptoError,
+            )
+
+            from services.client_field_readiness import (
+                require_client_encryption_ready,
+            )
+
+            from services.client_import_crypto import (
+                encrypt_import_payload,
+                ENCRYPTED_IMPORT_STATE,
+            )
+
+            if conn.autocommit:
+                raise ClientFieldCryptoError(
+                    "Protected import requires a transaction."
+                )
+
+            encryption_config = require_client_encryption_ready(
+                cur,
+                os.environ,
+            )
+
         workspace_profile = get_workspace_import_profile(
             cur,
             spa_id=spa_id,
@@ -5557,72 +5829,270 @@ def create_import_run(
                     f"({existing[1]})."
                 )
 
-        cur.execute(
-            """
-            INSERT INTO import_runs (
-                spa_id,
-                business_unit_id,
-                entity_type,
-                run_status,
-                source_filename,
-                source_extension,
-                source_size_bytes,
-                source_sha256,
-                mapping_json,
-                options_json,
-                total_rows,
-                requested_by
+        if protected_client_import:
+
+            from services.client_import_metadata_crypto import (
+                encrypt_import_metadata,
+                METADATA_STORAGE_STATE,
             )
-            VALUES (
-                %s, %s, %s, 'mapping',
-                %s, %s, %s, %s, %s, %s, %s, %s
+
+            # Reserve the existing sequence's next identifier
+            # before encrypting the confidential metadata.
+
+            cur.execute("""
+                SELECT nextval(
+                    pg_get_serial_sequence(
+                        'public.import_runs',
+                        'import_run_id'
+                    )::regclass
+                )
+            """)
+
+            reserved_run_id = cur.fetchone()[0]
+
+            if (
+                type(reserved_run_id) is not int
+                or reserved_run_id <= 0
+            ):
+
+                raise ClientFieldCryptoError(
+                    "Invalid reserved Import Run identifier."
+                )
+
+            metadata_state, metadata_envelope = (
+                encrypt_import_metadata(
+                    {
+                        "source_filename": parsed["filename"],
+                        "mapping_json": mapping_payload,
+                        "options_json": options_payload,
+                    },
+                    spa_id=spa_id,
+                    business_unit_id=business_unit_id,
+                    import_run_id=reserved_run_id,
+                    config=encryption_config,
+                )
             )
-            RETURNING import_run_id
-            """,
-            (
+
+            if metadata_state != METADATA_STORAGE_STATE:
+
+                raise ClientFieldCryptoError(
+                    "Unexpected protected metadata state."
+                )
+
+            cur.execute("""
+                INSERT INTO import_runs (
+                    import_run_id,
+                    spa_id,
+                    business_unit_id,
+                    entity_type,
+                    run_status,
+                    source_filename,
+                    source_extension,
+                    source_size_bytes,
+                    source_sha256,
+                    mapping_json,
+                    options_json,
+                    total_rows,
+                    requested_by,
+                    client_import_metadata_state,
+                    client_import_metadata
+                )
+                VALUES (
+                    %s, %s, %s, %s, 'mapping',
+                    'Protected client import',
+                    %s, %s, %s,
+                    '{}'::jsonb, '{}'::jsonb,
+                    %s, %s, 1, %s
+                )
+                RETURNING import_run_id
+            """, (
+                reserved_run_id,
                 spa_id,
                 business_unit_id,
                 profile["entity_type"],
-                parsed["filename"],
                 parsed["extension"],
                 source_size_bytes,
                 source_sha256,
-                Json(mapping_payload),
-                Json(options_payload),
                 parsed["row_count"],
                 requested_by,
-            ),
-        )
+                Json(metadata_envelope),
+            ))
+
+        else:
+
+            cur.execute(
+                """
+                INSERT INTO import_runs (
+                    spa_id,
+                    business_unit_id,
+                    entity_type,
+                    run_status,
+                    source_filename,
+                    source_extension,
+                    source_size_bytes,
+                    source_sha256,
+                    mapping_json,
+                    options_json,
+                    total_rows,
+                    requested_by
+                )
+                VALUES (
+                    %s, %s, %s, 'mapping',
+                    %s, %s, %s, %s, %s, %s, %s, %s
+                )
+                RETURNING import_run_id
+                """,
+                (
+                    spa_id,
+                    business_unit_id,
+                    profile["entity_type"],
+                    parsed["filename"],
+                    parsed["extension"],
+                    source_size_bytes,
+                    source_sha256,
+                    Json(mapping_payload),
+                    Json(options_payload),
+                    parsed["row_count"],
+                    requested_by,
+                ),
+            )
 
         import_run_id = cur.fetchone()[0]
 
-        if parsed["rows"]:
-            cur.executemany(
+        if (
+            protected_client_import
+            and import_run_id != reserved_run_id
+        ):
+
+            raise ClientFieldCryptoError(
+                "Protected Import Run identity mismatch."
+            )
+
+        if protected_client_import:
+
+            from services.client_import_batch import (
+                stage_encrypted_client_rows,
+            )
+
+            def encrypted_rows():
+                for source_row in parsed["rows"]:
+
+                    context = {
+                        "spa_id": spa_id,
+                        "business_unit_id": business_unit_id,
+                        "import_run_id": import_run_id,
+                        "source_row_number": source_row["row_number"],
+                        "config": encryption_config,
+                    }
+
+                    source_state, encrypted_source = (
+                        encrypt_import_payload(
+                            {"values": source_row["values"]},
+                            column="source_data",
+                            **context,
+                        )
+                    )
+
+                    mapped_state, encrypted_mapped = (
+                        encrypt_import_payload(
+                            {},
+                            column="mapped_data",
+                            **context,
+                        )
+                    )
+
+                    if (
+                        source_state != ENCRYPTED_IMPORT_STATE
+                        or mapped_state != ENCRYPTED_IMPORT_STATE
+                    ):
+                        raise ClientFieldCryptoError(
+                            "Unexpected protected import storage state."
+                        )
+
+                    review_state, review_envelope = (
+                        encrypt_import_metadata(
+                            {
+                                "validation_errors": [],
+                                "duplicate_details": {},
+                                "error_message": None,
+                            },
+                            **context,
+                        )
+                    )
+
+                    if review_state != METADATA_STORAGE_STATE:
+
+                        raise ClientFieldCryptoError(
+                            "Unexpected row metadata state."
+                        )
+
+                    yield (
+                        import_run_id,
+                        spa_id,
+                        business_unit_id,
+                        source_row["row_number"],
+                        Json(encrypted_source),
+                        Json(encrypted_mapped),
+                        ENCRYPTED_IMPORT_STATE,
+                        METADATA_STORAGE_STATE,
+                        Json(review_envelope),
+                    )
+
+            stage_encrypted_client_rows(
+                conn,
+                cur,
                 """
                 INSERT INTO import_run_rows (
                     import_run_id,
                     spa_id,
                     business_unit_id,
                     source_row_number,
-                    source_data
+                    source_data,
+                    mapped_data,
+                    client_import_storage_state,
+                    client_import_metadata_state,
+                    client_import_metadata,
+                    validation_errors,
+                    duplicate_details,
+                    error_message
                 )
                 VALUES (
-                    %s, %s, %s, %s, %s
+                    %s, %s, %s, %s, %s, %s, %s,
+                    %s, %s,
+                    '[]'::jsonb, '{}'::jsonb, NULL
                 )
                 """,
-                [
-                    (
+                encrypted_rows(),
+            )
+
+        else:
+            if parsed["rows"]:
+                cur.executemany(
+                    """
+                    INSERT INTO import_run_rows (
                         import_run_id,
                         spa_id,
                         business_unit_id,
-                        source_row["row_number"],
-                        Json({
-                            "values": source_row["values"],
-                        }),
+                        source_row_number,
+                        source_data
                     )
-                    for source_row in parsed["rows"]
-                ],
-            )
+                    VALUES (
+                        %s, %s, %s, %s, %s
+                    )
+                    """,
+                    [
+                        (
+                            import_run_id,
+                            spa_id,
+                            business_unit_id,
+                            source_row["row_number"],
+                            Json({
+                                "values": source_row["values"],
+                            }),
+                        )
+                        for source_row in parsed["rows"]
+                    ],
+                )
 
         conn.commit()
 
@@ -5641,18 +6111,202 @@ def create_import_run(
             "run_status": "mapping",
         }
 
+    except ImportServiceError:
+        if conn is not None:
+            cleanup(conn.rollback, "rollback")
+        raise
+
     except Exception:
-        conn.rollback()
+        if conn is not None:
+            cleanup(conn.rollback, "rollback")
+
+        if profile["entity_type"] == "clients":
+
+            raise ImportServiceError(
+                "Protected Client import could not be created."
+            ) from None
+
         raise
 
     finally:
-        cur.close()
-        conn.close()
+        try:
+            if cur is not None:
+                cleanup(cur.close, "cursor close")
+        finally:
+            if conn is not None:
+                cleanup(conn.close, "connection close")
 
 
 # =========================================================
 # DURABLE IMPORT RUN ANALYSIS / REVIEW
 # =========================================================
+
+def _client_import_mapping_config(conn, cur):
+    """Require authenticated client import readiness."""
+
+    import os
+
+    from services.client_field_crypto import (
+        ClientFieldCryptoError,
+    )
+
+    from services.client_field_readiness import (
+        require_client_encryption_ready,
+    )
+
+    try:
+
+        if conn.autocommit:
+            raise ClientFieldCryptoError(
+                "Protected import requires a transaction."
+            )
+
+        return require_client_encryption_ready(
+            cur,
+            os.environ,
+        )
+
+    except ClientFieldCryptoError:
+
+        raise ImportServiceError(
+            "Protected client import is unavailable."
+        ) from None
+
+
+def _decrypt_client_import_mapping_payload(
+    stored_payload,
+    *,
+    storage_state,
+    spa_id,
+    business_unit_id,
+    import_run_id,
+    source_row_number,
+    column,
+    config,
+):
+    """Authenticate a staged client payload before processing."""
+
+    from services.client_field_crypto import (
+        ClientFieldCryptoError,
+    )
+
+    from services.client_import_crypto import (
+        decrypt_import_payload,
+    )
+
+    try:
+
+        payload = decrypt_import_payload(
+            stored_payload,
+            storage_state=storage_state,
+            spa_id=spa_id,
+            business_unit_id=business_unit_id,
+            import_run_id=import_run_id,
+            source_row_number=source_row_number,
+            column=column,
+            config=config,
+        )
+
+        if column == "source_data":
+
+            if (
+                set(payload) != {"values"}
+                or not isinstance(payload["values"], list)
+                or not all(
+                    isinstance(value, str)
+                    for value in payload["values"]
+                )
+            ):
+                raise ClientFieldCryptoError(
+                    "Invalid protected source structure."
+                )
+
+        return payload
+
+    except ClientFieldCryptoError:
+
+        raise ImportServiceError(
+            "Protected client import information "
+            "could not be authenticated."
+        ) from None
+
+
+def _encrypt_client_import_mapped_data(
+    payload,
+    *,
+    spa_id,
+    business_unit_id,
+    import_run_id,
+    source_row_number,
+    config,
+):
+    """Encrypt validated client mapping results before storage."""
+
+    from services.client_field_crypto import (
+        ClientFieldCryptoError,
+    )
+
+    from services.client_import_crypto import (
+        encrypt_import_payload,
+        ENCRYPTED_IMPORT_STATE,
+    )
+
+    try:
+
+        state, encrypted = encrypt_import_payload(
+            payload,
+            spa_id=spa_id,
+            business_unit_id=business_unit_id,
+            import_run_id=import_run_id,
+            source_row_number=source_row_number,
+            column="mapped_data",
+            config=config,
+        )
+
+        if state != ENCRYPTED_IMPORT_STATE:
+            raise ClientFieldCryptoError(
+                "Unexpected protected import state."
+            )
+
+        return encrypted
+
+    except ClientFieldCryptoError:
+
+        raise ImportServiceError(
+            "Protected client mapping could not be saved."
+        ) from None
+
+
+def _encrypt_client_import_metadata(payload, **context):
+    """Encrypt metadata before persistence with sanitized errors."""
+
+    from services.client_field_crypto import ClientFieldCryptoError
+
+    from services.client_import_metadata_crypto import (
+        encrypt_import_metadata,
+        METADATA_STORAGE_STATE,
+    )
+
+    try:
+
+        state, envelope = encrypt_import_metadata(
+            payload, **context
+        )
+
+        if state != METADATA_STORAGE_STATE:
+
+            raise ClientFieldCryptoError(
+                "Unexpected metadata storage state."
+            )
+
+        return envelope
+
+    except ClientFieldCryptoError:
+
+        raise ImportServiceError(
+            "Protected Client import metadata could not be saved."
+        ) from None
+
 
 def analyze_import_run(
     import_run_id,
@@ -5660,6 +6314,8 @@ def analyze_import_run(
     spa_id,
     business_unit_id,
     mapping,
+    expected_entity_type=None,
+    expected_revision=None,
 ):
     """
     Apply the reviewed mapping to one durable staged Import Run.
@@ -5676,6 +6332,7 @@ def analyze_import_run(
 
     conn = get_db_connection()
     cur = conn.cursor()
+    protected = False
 
     try:
         cur.execute(
@@ -5708,6 +6365,118 @@ def analyze_import_run(
         entity_type = str(
             run[0] or ""
         ).strip().lower()
+
+        protected = entity_type == "clients"
+
+        if (
+            expected_entity_type is not None
+            and entity_type != expected_entity_type
+        ):
+
+            raise ImportServiceError(
+                "Import Run is not available for this import type."
+            )
+
+        if protected and expected_entity_type != "clients":
+
+            raise ImportServiceError(
+                "Client analysis requires the Client import workflow."
+            )
+
+        config = None
+
+        if protected:
+
+            # Serialize client analysis against other operations
+            # that acquire the same Import Run lock.
+
+            cur.execute(
+                """
+                SELECT
+                    entity_type,
+                    run_status,
+                    mapping_json,
+                    options_json,
+                    source_filename,
+                    client_import_metadata_state,
+                    client_import_metadata,
+                    client_import_revision
+                FROM import_runs
+                WHERE import_run_id = %s
+                  AND spa_id = %s
+                  AND business_unit_id = %s
+                  AND entity_type = 'clients'
+                FOR UPDATE
+                """,
+                (
+                    import_run_id,
+                    spa_id,
+                    business_unit_id,
+                ),
+            )
+
+            run = cur.fetchone()
+
+            if not run:
+
+                raise ImportServiceError(
+                    "Client Import Run is no longer available."
+                )
+
+            config = _client_import_mapping_config(
+                conn, cur
+            )
+
+            if (
+                len(run) != 8
+                or run[2:4] not in (({}, {}), [{}, {}])
+                or run[4] != "Protected client import"
+            ):
+
+                raise ImportServiceError(
+                    "Protected Client import metadata is unavailable."
+                )
+
+            if (
+                type(expected_revision) is not int
+                or not 0 < expected_revision <= 9223372036854775807
+            ):
+
+                raise ImportServiceError(
+                    "A current Client Import revision is required. "
+                    "Please refresh the page and try again."
+                )
+
+            if (
+                type(run[7]) is not int
+                or not 0 < run[7] <= 9223372036854775807
+            ):
+
+                raise ImportServiceError(
+                    "Protected Client Import revision is unavailable."
+                )
+
+            if expected_revision != run[7]:
+
+                raise ImportServiceError(
+                    "This Client Import has been updated since you "
+                    "opened this page. Please refresh and review "
+                    "the latest information before continuing."
+                )
+
+            run_metadata = _decrypt_client_import_metadata(
+                run[6],
+                storage_state=run[5],
+                spa_id=spa_id,
+                business_unit_id=business_unit_id,
+                import_run_id=import_run_id,
+                config=config,
+            )
+
+            run = list(run[:4])
+
+            run[2] = run_metadata["mapping_json"]
+            run[3] = run_metadata["options_json"]
 
         run_status = str(
             run[1] or ""
@@ -5802,11 +6571,18 @@ def analyze_import_run(
                 + "."
             )
 
+        protected_columns = (
+            ", client_import_storage_state, mapped_data"
+            ", client_import_metadata_state, client_import_metadata"
+            ", validation_errors, duplicate_details, error_message"
+            if protected else ""
+        )
+
         cur.execute(
-            """
+            f"""
             SELECT
                 source_row_number,
-                source_data
+                source_data{protected_columns}
             FROM import_run_rows
             WHERE import_run_id = %s
               AND spa_id = %s
@@ -5823,11 +6599,61 @@ def analyze_import_run(
         staged_rows = cur.fetchall()
 
         prepared_rows = []
+        previous_review_metadata = {}
 
-        for (
-            source_row_number,
-            source_data,
-        ) in staged_rows:
+        for stored_row in staged_rows:
+
+            source_row_number, source_data = stored_row[:2]
+
+            if protected:
+
+                if (
+                    len(stored_row) != 9
+                    or tuple(stored_row[6:9]) != ([], {}, None)
+                ):
+
+                    raise ImportServiceError(
+                        "Protected Client row metadata is unavailable."
+                    )
+
+                previous_review_metadata[source_row_number] = (
+                    _decrypt_client_import_metadata(
+                        stored_row[5],
+                        storage_state=stored_row[4],
+                        spa_id=spa_id,
+                        business_unit_id=business_unit_id,
+                        import_run_id=import_run_id,
+                        source_row_number=source_row_number,
+                        config=config,
+                    )
+                )
+
+                context = {
+                    "storage_state": stored_row[2],
+                    "spa_id": spa_id,
+                    "business_unit_id": business_unit_id,
+                    "import_run_id": import_run_id,
+                    "source_row_number": source_row_number,
+                    "config": config,
+                }
+
+                source_data = (
+                    _decrypt_client_import_mapping_payload(
+                        source_data,
+                        column="source_data",
+                        **context,
+                    )
+                )
+
+                # Authenticate the current mapped payload too.
+                # Remapping must not silently replace corruption.
+
+                _decrypt_client_import_mapping_payload(
+                    stored_row[3],
+                    column="mapped_data",
+                    **context,
+                )
+
             source_data = (
                 source_data
                 if isinstance(
@@ -5903,6 +6729,15 @@ def analyze_import_run(
             prepared_rows = (
                 annotate_client_import_file_duplicates(
                     prepared_rows
+                )
+            )
+
+            prepared_rows = (
+                annotate_client_import_existing_duplicates(
+                    cur,
+                    spa_id=spa_id,
+                    business_unit_id=business_unit_id,
+                    prepared_rows=prepared_rows,
                 )
             )
 
@@ -6112,46 +6947,109 @@ def analyze_import_run(
             ):
                 expense_needs_review_rows += 1
 
-            cur.execute(
-                """
-                UPDATE import_run_rows
-                SET mapped_data = %s,
-                    validation_status = %s,
-                    validation_errors = %s,
-                    duplicate_status = %s,
-                    duplicate_details = %s,
-                    review_decision = %s,
-                    updated_at = CURRENT_TIMESTAMP
-                WHERE import_run_id = %s
-                  AND spa_id = %s
-                  AND business_unit_id = %s
-                  AND source_row_number = %s
-                """,
-                (
-                    Json(
-                        row.get(
-                            "data",
-                            {},
-                        )
-                    ),
+            mapped_storage = row.get("data", {})
+
+            if protected:
+
+                mapped_storage = (
+                    _encrypt_client_import_mapped_data(
+                        mapped_storage,
+                        spa_id=spa_id,
+                        business_unit_id=business_unit_id,
+                        import_run_id=import_run_id,
+                        source_row_number=row["row_number"],
+                        config=config,
+                    )
+                )
+
+            protected_state_filter = (
+                " AND client_import_storage_state = 1"
+                if protected else ""
+            )
+
+            if protected:
+
+                review_envelope = _encrypt_client_import_metadata(
+                    {
+                        "validation_errors": row.get("errors", []),
+                        "duplicate_details": duplicate_details,
+                        "error_message": previous_review_metadata[
+                            row["row_number"]
+                        ]["error_message"],
+                    },
+                    spa_id=spa_id,
+                    business_unit_id=business_unit_id,
+                    import_run_id=import_run_id,
+                    source_row_number=row["row_number"],
+                    config=config,
+                )
+
+                cur.execute("""
+                    UPDATE import_run_rows
+                    SET mapped_data = %s,
+                        validation_status = %s,
+                        validation_errors = '[]'::jsonb,
+                        duplicate_status = %s,
+                        duplicate_details = '{}'::jsonb,
+                        error_message = NULL,
+                        review_decision = %s,
+                        client_import_metadata = %s,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE import_run_id = %s
+                      AND spa_id = %s
+                      AND business_unit_id = %s
+                      AND source_row_number = %s
+                      AND client_import_storage_state = 1
+                      AND client_import_metadata_state = 1
+                """, (
+                    Json(mapped_storage),
                     validation_status,
-                    Json(
-                        row.get(
-                            "errors",
-                            [],
-                        )
-                    ),
                     duplicate_status,
-                    Json(
-                        duplicate_details
-                    ),
                     review_decision,
+                    Json(review_envelope),
                     import_run_id,
                     spa_id,
                     business_unit_id,
                     row["row_number"],
-                ),
-            )
+                ))
+
+            else:
+
+                cur.execute(
+                    f"""
+                    UPDATE import_run_rows
+                    SET mapped_data = %s,
+                        validation_status = %s,
+                        validation_errors = %s,
+                        duplicate_status = %s,
+                        duplicate_details = %s,
+                        review_decision = %s,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE import_run_id = %s
+                      AND spa_id = %s
+                      AND business_unit_id = %s
+                      AND source_row_number = %s{protected_state_filter}
+                    """,
+                    (
+                        Json(mapped_storage),
+                        validation_status,
+                        Json(
+                            row.get(
+                                "errors",
+                                [],
+                            )
+                        ),
+                        duplicate_status,
+                        Json(
+                            duplicate_details
+                        ),
+                        review_decision,
+                        import_run_id,
+                        spa_id,
+                        business_unit_id,
+                        row["row_number"],
+                    ),
+                )
 
             if cur.rowcount != 1:
                 raise ImportServiceError(
@@ -6195,29 +7093,39 @@ def analyze_import_run(
                 "merchant_verification"
             ] = merchant_verification
 
-        cur.execute(
-            """
-            UPDATE import_runs
-            SET mapping_json = %s,
-                options_json = %s,
-                run_status = %s,
-                valid_rows = %s,
-                invalid_rows = %s,
-                strong_duplicate_rows = %s,
-                possible_duplicate_rows = %s,
-                last_activity_at = CURRENT_TIMESTAMP,
-                updated_at = CURRENT_TIMESTAMP
-            WHERE import_run_id = %s
-              AND spa_id = %s
-              AND business_unit_id = %s
-            """,
-            (
-                Json(
-                    updated_mapping_json
-                ),
-                Json(
-                    updated_options_json
-                ),
+        if protected:
+
+            run_envelope = _encrypt_client_import_metadata(
+                {
+                    "source_filename": run_metadata["source_filename"],
+                    "mapping_json": updated_mapping_json,
+                    "options_json": updated_options_json,
+                },
+                spa_id=spa_id,
+                business_unit_id=business_unit_id,
+                import_run_id=import_run_id,
+                config=config,
+            )
+
+            cur.execute("""
+                UPDATE import_runs
+                SET mapping_json = '{}'::jsonb,
+                    options_json = '{}'::jsonb,
+                    client_import_metadata = %s,
+                    run_status = %s,
+                    valid_rows = %s,
+                    invalid_rows = %s,
+                    strong_duplicate_rows = %s,
+                    possible_duplicate_rows = %s,
+                    last_activity_at = CURRENT_TIMESTAMP,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE import_run_id = %s
+                  AND spa_id = %s
+                  AND business_unit_id = %s
+                  AND entity_type = 'clients'
+                  AND client_import_metadata_state = 1
+            """, (
+                Json(run_envelope),
                 next_status,
                 valid_rows,
                 invalid_rows,
@@ -6226,8 +7134,43 @@ def analyze_import_run(
                 import_run_id,
                 spa_id,
                 business_unit_id,
-            ),
-        )
+            ))
+
+        else:
+
+            cur.execute(
+                """
+                UPDATE import_runs
+                SET mapping_json = %s,
+                    options_json = %s,
+                    run_status = %s,
+                    valid_rows = %s,
+                    invalid_rows = %s,
+                    strong_duplicate_rows = %s,
+                    possible_duplicate_rows = %s,
+                    last_activity_at = CURRENT_TIMESTAMP,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE import_run_id = %s
+                  AND spa_id = %s
+                  AND business_unit_id = %s
+                """,
+                (
+                    Json(
+                        updated_mapping_json
+                    ),
+                    Json(
+                        updated_options_json
+                    ),
+                    next_status,
+                    valid_rows,
+                    invalid_rows,
+                    strong_duplicate_rows,
+                    possible_duplicate_rows,
+                    import_run_id,
+                    spa_id,
+                    business_unit_id,
+                ),
+            )
 
         if cur.rowcount != 1:
             raise ImportServiceError(
@@ -6253,8 +7196,19 @@ def analyze_import_run(
             ),
         }
 
+    except ImportServiceError:
+        conn.rollback()
+        raise
+
     except Exception:
         conn.rollback()
+
+        if protected:
+
+            raise ImportServiceError(
+                "Protected Client import analysis could not be completed."
+            ) from None
+
         raise
 
     finally:
@@ -6271,6 +7225,7 @@ def get_import_run_records(
     *,
     spa_id,
     business_unit_id,
+    authorize_entity=None,
 ):
     """
     Load the complete durable transaction/review view for one
@@ -6311,7 +7266,10 @@ def get_import_run_records(
                 requested_at,
                 started_at,
                 completed_at,
-                failure_message
+                failure_message,
+                mapping_json,
+                client_import_metadata_state,
+                client_import_metadata
             FROM import_runs
             WHERE import_run_id = %s
               AND spa_id = %s
@@ -6335,6 +7293,138 @@ def get_import_run_records(
         entity_type = str(
             run[0] or ""
         ).strip().lower()
+
+        protected = entity_type == "clients"
+
+        if protected and not callable(authorize_entity):
+
+            raise ImportServiceError(
+                "Protected Client review authorization is required."
+            )
+
+        if authorize_entity is not None:
+
+            if not callable(authorize_entity):
+
+                raise ImportServiceError(
+                    "Import authorization is unavailable."
+                )
+
+            # Authorization must complete before encryption
+            # readiness or staged payload retrieval.
+
+            authorize_entity({
+                "entity_type": entity_type,
+            })
+
+        config = (
+            _client_import_mapping_config(conn, cur)
+            if protected else None
+        )
+
+        client_import_revision = None
+
+        if protected:
+
+            if conn.autocommit:
+
+                raise ImportServiceError(
+                    "Protected Client import requires a transaction."
+                )
+
+            # Re-read the parent under a shared lock after
+            # authorization and readiness verification.
+            # All supported Client import writers lock
+            # the parent before mutating staged records.
+
+            try:
+
+                cur.execute(
+                    """
+                    SELECT
+                        entity_type,
+                        run_status,
+                        source_filename,
+                        source_extension,
+                        source_size_bytes,
+                        options_json,
+                        total_rows,
+                        valid_rows,
+                        invalid_rows,
+                        strong_duplicate_rows,
+                        possible_duplicate_rows,
+                        imported_rows,
+                        skipped_rows,
+                        error_rows,
+                        requested_at,
+                        started_at,
+                        completed_at,
+                        failure_message,
+                        mapping_json,
+                        client_import_metadata_state,
+                        client_import_metadata,
+                        client_import_revision
+                    FROM import_runs
+                    WHERE import_run_id = %s
+                      AND spa_id = %s
+                      AND business_unit_id = %s
+                      AND entity_type = 'clients'
+                    LIMIT 1
+                    FOR SHARE
+                    """,
+                    (
+                        import_run_id,
+                        spa_id,
+                        business_unit_id,
+                    ),
+                )
+
+                run = cur.fetchone()
+
+            except Exception:
+
+                raise ImportServiceError(
+                    "Protected Client import could not be loaded."
+                ) from None
+
+            if (
+                not run
+                or len(run) != 22
+                or type(run[21]) is not int
+                or not 0 < run[21] <= 9223372036854775807
+            ):
+
+                raise ImportServiceError(
+                    "Protected Client import revision is unavailable."
+                )
+
+            client_import_revision = run[21]
+
+
+            if (
+                len(run) != 22
+                or run[2] != "Protected client import"
+                or run[5] != {}
+                or run[18] != {}
+            ):
+
+                raise ImportServiceError(
+                    "Protected Client import metadata is unavailable."
+                )
+
+            metadata = _decrypt_client_import_metadata(
+                run[20],
+                storage_state=run[19],
+                spa_id=spa_id,
+                business_unit_id=business_unit_id,
+                import_run_id=import_run_id,
+                config=config,
+            )
+
+            run = list(run[:18])
+
+            run[2] = metadata["source_filename"]
+            run[5] = metadata["options_json"]
 
         options_payload = (
             run[5]
@@ -6465,8 +7555,16 @@ def get_import_run_records(
                 ),
             )
         else:
+
+            protected_columns = (
+                ", client_import_storage_state"
+                ", client_import_metadata_state"
+                ", client_import_metadata"
+                if protected else ""
+            )
+
             cur.execute(
-                """
+                f"""
                 SELECT
                     import_run_row_id,
                     source_row_number,
@@ -6479,7 +7577,7 @@ def get_import_run_records(
                     review_decision,
                     import_status,
                     imported_record_id,
-                    error_message
+                    error_message{protected_columns}
                 FROM import_run_rows
                 WHERE import_run_id = %s
                   AND spa_id = %s
@@ -6495,20 +7593,88 @@ def get_import_run_records(
 
         records = []
 
-        for (
-            import_run_row_id,
-            source_row_number,
-            source_data,
-            mapped_data,
-            validation_status,
-            validation_errors,
-            duplicate_status,
-            duplicate_details,
-            review_decision,
-            import_status,
-            imported_record_id,
-            error_message,
-        ) in cur.fetchall():
+        for stored_row in cur.fetchall():
+
+            (
+                import_run_row_id,
+                source_row_number,
+                source_data,
+                mapped_data,
+                validation_status,
+                validation_errors,
+                duplicate_status,
+                duplicate_details,
+                review_decision,
+                import_status,
+                imported_record_id,
+                error_message,
+            ) = stored_row[:12]
+
+            if protected:
+
+                if len(stored_row) != 15:
+
+                    raise ImportServiceError(
+                        "Unexpected protected import row structure."
+                    )
+
+                if (
+                    validation_errors != []
+                    or duplicate_details != {}
+                    or error_message is not None
+                ):
+
+                    raise ImportServiceError(
+                        "Protected Client review metadata is unavailable."
+                    )
+
+                review_metadata = _decrypt_client_import_metadata(
+                    stored_row[14],
+                    storage_state=stored_row[13],
+                    spa_id=spa_id,
+                    business_unit_id=business_unit_id,
+                    import_run_id=import_run_id,
+                    source_row_number=source_row_number,
+                    config=config,
+                )
+
+                validation_errors = review_metadata[
+                    "validation_errors"
+                ]
+
+                duplicate_details = review_metadata[
+                    "duplicate_details"
+                ]
+
+                error_message = review_metadata[
+                    "error_message"
+                ]
+
+                context = {
+                    "storage_state": stored_row[12],
+                    "spa_id": spa_id,
+                    "business_unit_id": business_unit_id,
+                    "import_run_id": import_run_id,
+                    "source_row_number": source_row_number,
+                    "config": config,
+                }
+
+                source_data = (
+                    _decrypt_client_import_mapping_payload(
+                        source_data,
+                        column="source_data",
+                        **context,
+                    )
+                )
+
+                mapped_data = (
+                    _decrypt_client_import_mapping_payload(
+                        mapped_data,
+                        column="mapped_data",
+                        **context,
+                    )
+                )
+
 
             source_data = (
                 source_data
@@ -6741,6 +7907,10 @@ def get_import_run_records(
 
         return {
             "import_run_id": import_run_id,
+            **(
+                {"client_import_revision": client_import_revision}
+                if protected else {}
+            ),
             "entity_type": entity_type,
             "display_name": profile["display_name"],
             "run_status": run[1],
@@ -7355,6 +8525,7 @@ def update_client_import_review_decision(
     decision,
     spa_id,
     business_unit_id,
+    expected_revision=None,
 ):
     """
     Apply one durable Client Import review decision.
@@ -7380,11 +8551,24 @@ def update_client_import_review_decision(
     cur = conn.cursor()
 
     try:
+
+        if conn.autocommit:
+
+            raise ImportServiceError(
+                "Protected client review requires a transaction."
+            )
+
         cur.execute(
             """
             SELECT
                 entity_type,
-                run_status
+                run_status,
+                source_filename,
+                mapping_json,
+                options_json,
+                client_import_metadata_state,
+                client_import_metadata,
+                client_import_revision
             FROM import_runs
             WHERE import_run_id = %s
               AND spa_id = %s
@@ -7413,10 +8597,58 @@ def update_client_import_review_decision(
                 "This review action is available for Client imports only."
             )
 
-        if run_status in {"completed", "failed"}:
+        if run_status not in {"review", "ready"}:
             raise ImportServiceError(
                 "This Client Import Run can no longer be reviewed."
             )
+
+        config = _client_import_mapping_config(conn, cur)
+
+        if (
+            len(run) != 8
+            or tuple(run[2:5])
+                != ("Protected client import", {}, {})
+        ):
+
+            raise ImportServiceError(
+                "Protected Client review metadata is unavailable."
+            )
+
+        if (
+            type(expected_revision) is not int
+            or not 0 < expected_revision <= 9223372036854775807
+        ):
+
+            raise ImportServiceError(
+                "A current Client Import revision is required. "
+                "Please refresh the page and try again."
+            )
+
+        if (
+            type(run[7]) is not int
+            or not 0 < run[7] <= 9223372036854775807
+        ):
+
+            raise ImportServiceError(
+                "Protected Client Import revision is unavailable."
+            )
+
+        if expected_revision != run[7]:
+
+            raise ImportServiceError(
+                "This Client Import has been updated since you "
+                "opened this page. Please refresh and review "
+                "the latest information before continuing."
+            )
+
+        _decrypt_client_import_metadata(
+            run[6],
+            storage_state=run[5],
+            spa_id=spa_id,
+            business_unit_id=business_unit_id,
+            import_run_id=import_run_id,
+            config=config,
+        )
 
         cur.execute(
             """
@@ -7424,7 +8656,16 @@ def update_client_import_review_decision(
                 validation_status,
                 duplicate_status,
                 review_decision,
-                import_status
+                import_status,
+                source_row_number,
+                source_data,
+                mapped_data,
+                client_import_storage_state,
+                client_import_metadata_state,
+                client_import_metadata,
+                validation_errors,
+                duplicate_details,
+                error_message
             FROM import_run_rows
             WHERE import_run_row_id = %s
               AND import_run_id = %s
@@ -7445,6 +8686,17 @@ def update_client_import_review_decision(
         if not row:
             raise ImportServiceError(
                 "Client Import row was not found in this workspace."
+            )
+
+        if (
+            len(row) != 13
+            or row[7] != 1
+            or row[8] != 1
+            or tuple(row[10:13]) != ([], {}, None)
+        ):
+
+            raise ImportServiceError(
+                "Protected client review storage is invalid."
             )
 
         validation_status = str(
@@ -7482,6 +8734,47 @@ def update_client_import_review_decision(
                     "This Client row has an unresolved duplicate state."
                 )
 
+        if decision == "approved":
+
+            _decrypt_client_import_metadata(
+                row[9],
+                storage_state=row[8],
+                spa_id=spa_id,
+                business_unit_id=business_unit_id,
+                import_run_id=import_run_id,
+                source_row_number=row[4],
+                config=config,
+            )
+
+            context = {
+                "storage_state": row[7],
+                "spa_id": spa_id,
+                "business_unit_id": business_unit_id,
+                "import_run_id": import_run_id,
+                "source_row_number": row[4],
+                "config": config,
+            }
+
+            _decrypt_client_import_mapping_payload(
+                row[5],
+                column="source_data",
+                **context,
+            )
+
+            approved_data = (
+                _decrypt_client_import_mapping_payload(
+                    row[6],
+                    column="mapped_data",
+                    **context,
+                )
+            )
+
+            if not approved_data:
+
+                raise ImportServiceError(
+                    "Client mapping must be completed before approval."
+                )
+
         cur.execute(
             """
             UPDATE import_run_rows
@@ -7492,6 +8785,8 @@ def update_client_import_review_decision(
               AND spa_id = %s
               AND business_unit_id = %s
               AND import_status = 'pending'
+              AND client_import_storage_state = 1
+              AND client_import_metadata_state = 1
             """,
             (
                 decision,
@@ -7546,6 +8841,8 @@ def update_client_import_review_decision(
             WHERE import_run_id = %s
               AND spa_id = %s
               AND business_unit_id = %s
+              AND entity_type = 'clients'
+              AND client_import_metadata_state = 1
             """,
             (
                 next_status,
@@ -7554,6 +8851,12 @@ def update_client_import_review_decision(
                 business_unit_id,
             ),
         )
+
+        if cur.rowcount != 1:
+
+            raise ImportServiceError(
+                "Protected Client Import Run changed during review."
+            )
 
         conn.commit()
 
@@ -7565,9 +8868,16 @@ def update_client_import_review_decision(
             "unresolved_review_rows": unresolved_review_rows,
         }
 
-    except Exception:
+    except ImportServiceError:
         conn.rollback()
         raise
+
+    except Exception:
+        conn.rollback()
+
+        raise ImportServiceError(
+            "Protected Client review could not be completed."
+        ) from None
 
     finally:
         cur.close()
@@ -7582,6 +8892,7 @@ def discard_client_import_review_rows(
     spa_id,
     business_unit_id,
     import_run_row_ids=None,
+    expected_revision=None,
 ):
     """
     Bulk-discard unresolved Client Import review rows.
@@ -7619,11 +8930,24 @@ def discard_client_import_review_rows(
     cur = conn.cursor()
 
     try:
+
+        if conn.autocommit:
+
+            raise ImportServiceError(
+                "Protected client review requires a transaction."
+            )
+
         cur.execute(
             """
             SELECT
                 entity_type,
-                run_status
+                run_status,
+                source_filename,
+                mapping_json,
+                options_json,
+                client_import_metadata_state,
+                client_import_metadata,
+                client_import_revision
             FROM import_runs
             WHERE import_run_id = %s
               AND spa_id = %s
@@ -7658,10 +8982,58 @@ def discard_client_import_review_rows(
                 "for Client imports only."
             )
 
-        if run_status in {"completed", "failed"}:
+        if run_status not in {"review", "ready"}:
             raise ImportServiceError(
                 "This Client Import Run can no longer be reviewed."
             )
+
+        config = _client_import_mapping_config(conn, cur)
+
+        if (
+            len(run) != 8
+            or tuple(run[2:5])
+                != ("Protected client import", {}, {})
+        ):
+
+            raise ImportServiceError(
+                "Protected Client review metadata is unavailable."
+            )
+
+        if (
+            type(expected_revision) is not int
+            or not 0 < expected_revision <= 9223372036854775807
+        ):
+
+            raise ImportServiceError(
+                "A current Client Import revision is required. "
+                "Please refresh the page and try again."
+            )
+
+        if (
+            type(run[7]) is not int
+            or not 0 < run[7] <= 9223372036854775807
+        ):
+
+            raise ImportServiceError(
+                "Protected Client Import revision is unavailable."
+            )
+
+        if expected_revision != run[7]:
+
+            raise ImportServiceError(
+                "This Client Import has been updated since you "
+                "opened this page. Please refresh and review "
+                "the latest information before continuing."
+            )
+
+        _decrypt_client_import_metadata(
+            run[6],
+            storage_state=run[5],
+            spa_id=spa_id,
+            business_unit_id=business_unit_id,
+            import_run_id=import_run_id,
+            config=config,
+        )
 
         if discard_all_remaining:
             cur.execute(
@@ -7673,6 +9045,8 @@ def discard_client_import_review_rows(
                   AND spa_id = %s
                   AND business_unit_id = %s
                   AND import_status = 'pending'
+                  AND client_import_storage_state = 1
+                  AND client_import_metadata_state = 1
                   AND (
                       review_decision IS NULL
                       OR review_decision NOT IN (
@@ -7699,6 +9073,8 @@ def discard_client_import_review_rows(
                   AND business_unit_id = %s
                   AND import_run_row_id = ANY(%s)
                   AND import_status = 'pending'
+                  AND client_import_storage_state = 1
+                  AND client_import_metadata_state = 1
                   AND (
                       review_decision IS NULL
                       OR review_decision NOT IN (
@@ -7767,6 +9143,8 @@ def discard_client_import_review_rows(
             WHERE import_run_id = %s
               AND spa_id = %s
               AND business_unit_id = %s
+              AND entity_type = 'clients'
+              AND client_import_metadata_state = 1
             """,
             (
                 next_status,
@@ -7775,6 +9153,12 @@ def discard_client_import_review_rows(
                 business_unit_id,
             ),
         )
+
+        if cur.rowcount != 1:
+
+            raise ImportServiceError(
+                "Protected Client Import Run changed during review."
+            )
 
         conn.commit()
 
@@ -7785,9 +9169,16 @@ def discard_client_import_review_rows(
             "unresolved_review_rows": unresolved_review_rows,
         }
 
-    except Exception:
+    except ImportServiceError:
         conn.rollback()
         raise
+
+    except Exception:
+        conn.rollback()
+
+        raise ImportServiceError(
+            "Protected Client review could not be completed."
+        ) from None
 
     finally:
         cur.close()
@@ -7993,6 +9384,7 @@ def process_client_import_packet(
     spa_id,
     business_unit_id,
     packet_size=CLIENT_IMPORT_PACKET_SIZE,
+    expected_revision=None,
 ):
     """
     Import one bounded packet of validated Client rows.
@@ -8030,13 +9422,26 @@ def process_client_import_packet(
     cur = conn.cursor()
 
     try:
+
+        if conn.autocommit:
+
+            raise ImportServiceError(
+                "Protected client import requires a transaction."
+            )
+
         # Lock the run so two requests cannot process the same
         # packet at the same time.
         cur.execute(
             """
             SELECT
                 entity_type,
-                run_status
+                run_status,
+                source_filename,
+                mapping_json,
+                options_json,
+                client_import_metadata_state,
+                client_import_metadata,
+                client_import_revision
             FROM import_runs
             WHERE import_run_id = %s
               AND spa_id = %s
@@ -8069,6 +9474,66 @@ def process_client_import_packet(
             raise ImportServiceError(
                 "This importer currently executes Client runs only."
             )
+
+        from psycopg2 import DataError, IntegrityError
+
+        from services.client_field_crypto import (
+            ClientFieldCryptoError,
+        )
+
+        from services.client_field_storage import (
+            encrypt_health_fields,
+        )
+
+        encryption_config = (
+            _client_import_mapping_config(conn, cur)
+        )
+
+        if (
+            len(run) != 8
+            or tuple(run[2:5])
+                != ("Protected client import", {}, {})
+        ):
+
+            raise ImportServiceError(
+                "Protected Client import metadata is unavailable."
+            )
+
+        if (
+            type(expected_revision) is not int
+            or not 0 < expected_revision <= 9223372036854775807
+        ):
+
+            raise ImportServiceError(
+                "A current Client Import revision is required. "
+                "Please refresh the page and try again."
+            )
+
+        if (
+            type(run[7]) is not int
+            or not 0 < run[7] <= 9223372036854775807
+        ):
+
+            raise ImportServiceError(
+                "Protected Client Import revision is unavailable."
+            )
+
+        if expected_revision != run[7]:
+
+            raise ImportServiceError(
+                "This Client Import has been updated since you "
+                "opened this page. Please refresh and review "
+                "the latest information before continuing."
+            )
+
+        _decrypt_client_import_metadata(
+            run[6],
+            storage_state=run[5],
+            spa_id=spa_id,
+            business_unit_id=business_unit_id,
+            import_run_id=import_run_id,
+            config=encryption_config,
+        )
 
         # A completed run is safely idempotent.
         if run_status == "completed":
@@ -8108,6 +9573,7 @@ def process_client_import_packet(
                 "This Import Run is not ready to import. "
                 "Complete its review first."
             )
+
 
         # Approval never overrides validation or a strong duplicate.
         # A possible duplicate may proceed only because the user
@@ -8183,6 +9649,8 @@ def process_client_import_packet(
               AND business_unit_id = %s
               AND import_status = 'pending'
               AND review_decision = 'discard'
+              AND client_import_storage_state = 1
+              AND client_import_metadata_state = 1
             """,
             (
                 import_run_id,
@@ -8217,7 +9685,14 @@ def process_client_import_packet(
             SELECT
                 import_run_row_id,
                 source_row_number,
-                mapped_data
+                mapped_data,
+                source_data,
+                client_import_storage_state,
+                client_import_metadata_state,
+                client_import_metadata,
+                validation_errors,
+                duplicate_details,
+                error_message
             FROM import_run_rows
             WHERE import_run_id = %s
               AND spa_id = %s
@@ -8228,6 +9703,7 @@ def process_client_import_packet(
               AND import_status = 'pending'
             ORDER BY source_row_number
             LIMIT %s
+            FOR UPDATE
             """,
             (
                 import_run_id,
@@ -8238,23 +9714,105 @@ def process_client_import_packet(
         )
 
         packet_rows = cur.fetchall()
+
+        # Authenticate the entire selected packet before
+        # creating any final Client records.
+
+        authenticated_packet = []
+
+        for stored_row in packet_rows:
+
+            if (
+                len(stored_row) != 10
+                or stored_row[4] != 1
+                or stored_row[5] != 1
+                or tuple(stored_row[7:10]) != ([], {}, None)
+            ):
+
+                raise ImportServiceError(
+                    "Unexpected protected client import row structure."
+                )
+
+            (
+                import_run_row_id,
+                source_row_number,
+                mapped_data,
+                source_data,
+                storage_state,
+            ) = stored_row[:5]
+
+            metadata_context = {
+                "spa_id": spa_id,
+                "business_unit_id": business_unit_id,
+                "import_run_id": import_run_id,
+                "source_row_number": source_row_number,
+                "config": encryption_config,
+            }
+
+            review_metadata = _decrypt_client_import_metadata(
+                stored_row[6],
+                storage_state=stored_row[5],
+                **metadata_context,
+            )
+
+            context = {
+                "storage_state": storage_state,
+                "spa_id": spa_id,
+                "business_unit_id": business_unit_id,
+                "import_run_id": import_run_id,
+                "source_row_number": source_row_number,
+                "config": encryption_config,
+            }
+
+            _decrypt_client_import_mapping_payload(
+                source_data,
+                column="source_data",
+                **context,
+            )
+
+            data = (
+                _decrypt_client_import_mapping_payload(
+                    mapped_data,
+                    column="mapped_data",
+                    **context,
+                )
+            )
+
+            if not data:
+
+                raise ImportServiceError(
+                    "Approved client mapping is unavailable."
+                )
+
+            authenticated_packet.append((
+                import_run_row_id,
+                source_row_number,
+                data,
+                review_metadata,
+            ))
+
         processed_this_packet = 0
 
         for (
             import_run_row_id,
             source_row_number,
-            mapped_data,
-        ) in packet_rows:
+            data,
+            review_metadata,
+        ) in authenticated_packet:
 
-            data = (
-                mapped_data
-                if isinstance(mapped_data, dict)
-                else {}
-            )
+            metadata_context = {
+                "spa_id": spa_id,
+                "business_unit_id": business_unit_id,
+                "import_run_id": import_run_id,
+                "source_row_number": source_row_number,
+                "config": encryption_config,
+            }
 
             cur.execute(
                 "SAVEPOINT client_import_row"
             )
+
+            row_write_stage = "client_insert"
 
             try:
                 cur.execute(
@@ -8380,6 +9938,8 @@ def process_client_import_packet(
                     ),
                 )
 
+                row_write_stage = "protection"
+
                 client_id = cur.fetchone()[0]
 
                 client_information_keys = tuple(
@@ -8410,6 +9970,29 @@ def process_client_import_packet(
                 )
 
                 if has_client_information_data:
+
+                    storage_state, protected_values = (
+                        encrypt_health_fields(
+                            {
+                                "allergies":
+                                    data.get("allergies") or None,
+                                "medications":
+                                    data.get("medications") or None,
+                            },
+                            spa_id=spa_id,
+                            client_id=client_id,
+                            config=encryption_config,
+                        )
+                    )
+
+                    if storage_state != 1:
+
+                        raise ClientFieldCryptoError(
+                            "Unexpected client health storage state."
+                        )
+
+                    row_write_stage = "health_insert"
+
                     cur.execute(
                         """
                         INSERT INTO client_health_profile (
@@ -8434,13 +10017,14 @@ def process_client_import_packet(
                             last_facial_date,
                             notes1,
                             notes2,
-                            notes3
+                            notes3,
+                            client_field_storage_state
                         )
                         VALUES (
                             %s, %s, %s, %s, %s, %s, %s,
                             %s, %s, %s, %s, %s, %s, %s,
                             %s, %s, %s, %s, %s, %s, %s,
-                            %s
+                            %s, %s
                         )
                         """,
                         (
@@ -8451,8 +10035,8 @@ def process_client_import_packet(
                             data.get("fitzpatrick_id") or None,
                             data.get("skin_concerns") or None,
                             data.get("skin_conditions") or None,
-                            data.get("allergies") or None,
-                            data.get("medications") or None,
+                            protected_values["allergies"],
+                            protected_values["medications"],
                             data.get(
                                 "current_medical_conditions"
                             ) or None,
@@ -8470,8 +10054,19 @@ def process_client_import_packet(
                             data.get("notes1") or None,
                             data.get("notes2") or None,
                             data.get("notes3") or None,
+                            storage_state,
                         ),
                     )
+
+                row_write_stage = "finalize"
+
+                success_metadata = _encrypt_client_import_metadata(
+                    {
+                        **review_metadata,
+                        "error_message": None,
+                    },
+                    **metadata_context,
+                )
 
                 cur.execute(
                     """
@@ -8479,6 +10074,7 @@ def process_client_import_packet(
                     SET import_status = 'imported',
                         imported_record_id = %s,
                         error_message = NULL,
+                        client_import_metadata = %s,
                         updated_at = CURRENT_TIMESTAMP
                     WHERE import_run_row_id = %s
                       AND import_run_id = %s
@@ -8486,9 +10082,12 @@ def process_client_import_packet(
                       AND business_unit_id = %s
                       AND review_decision = 'approved'
                       AND import_status = 'pending'
+                      AND client_import_storage_state = 1
+                      AND client_import_metadata_state = 1
                     """,
                     (
                         client_id,
+                        Json(success_metadata),
                         import_run_row_id,
                         import_run_id,
                         spa_id,
@@ -8508,7 +10107,27 @@ def process_client_import_packet(
 
                 processed_this_packet += 1
 
-            except Exception as exc:
+            except (DataError, IntegrityError) as exc:
+
+                constraint_name = (
+                    getattr(exc.diag, "constraint_name", None)
+                    or ""
+                )
+
+                if (
+                    row_write_stage not in {
+                        "client_insert", "health_insert"
+                    }
+                    or constraint_name.startswith((
+                        "chk_client_field_",
+                        "chk_client_import_",
+                    ))
+                ):
+
+                    raise ImportServiceError(
+                        "Protected Client packet storage failed."
+                    ) from None
+
                 cur.execute(
                     "ROLLBACK TO SAVEPOINT client_import_row"
                 )
@@ -8517,26 +10136,48 @@ def process_client_import_packet(
                     "RELEASE SAVEPOINT client_import_row"
                 )
 
+                error_metadata = _encrypt_client_import_metadata(
+                    {
+                        **review_metadata,
+                        "error_message": (
+                            "Client record could not be imported. "
+                            "Review the source data."
+                        ),
+                    },
+                    **metadata_context,
+                )
+
                 cur.execute(
                     """
                     UPDATE import_run_rows
                     SET import_status = 'error',
                         imported_record_id = NULL,
-                        error_message = %s,
+                        error_message = NULL,
+                        client_import_metadata = %s,
                         updated_at = CURRENT_TIMESTAMP
                     WHERE import_run_row_id = %s
                       AND import_run_id = %s
                       AND spa_id = %s
                       AND business_unit_id = %s
+                      AND review_decision = 'approved'
+                      AND import_status = 'pending'
+                      AND client_import_storage_state = 1
+                      AND client_import_metadata_state = 1
                     """,
                     (
-                        str(exc)[:1000],
+                        Json(error_metadata),
                         import_run_row_id,
                         import_run_id,
                         spa_id,
                         business_unit_id,
                     ),
                 )
+
+                if cur.rowcount != 1:
+
+                    raise ImportServiceError(
+                        "Protected Client error state changed."
+                    )
 
         # Recalculate from durable row state rather than relying
         # on in-memory increments. This keeps retries deterministic.
@@ -8618,6 +10259,12 @@ def process_client_import_packet(
             ),
         )
 
+        if cur.rowcount != 1:
+
+            raise ImportServiceError(
+                "Protected Client Import Run changed."
+            )
+
         conn.commit()
 
         return {
@@ -8632,9 +10279,16 @@ def process_client_import_packet(
             "remaining_rows": remaining_rows,
         }
 
-    except Exception:
+    except ImportServiceError:
         conn.rollback()
         raise
+
+    except Exception:
+        conn.rollback()
+
+        raise ImportServiceError(
+            "Protected client import could not be completed."
+        ) from None
 
     finally:
         cur.close()
@@ -11466,12 +13120,52 @@ def process_peachpos_income_import_packet(
 # IMPORT RUN MAPPING DATA
 # =========================================================
 
+def _decrypt_client_import_metadata(
+    stored_payload,
+    *,
+    storage_state,
+    spa_id,
+    business_unit_id,
+    import_run_id,
+    config,
+    source_row_number=None,
+):
+    """Recover protected metadata without exposing failure details."""
+
+    from services.client_field_crypto import (
+        ClientFieldCryptoError,
+    )
+
+    from services.client_import_metadata_crypto import (
+        decrypt_import_metadata,
+    )
+
+    try:
+
+        return decrypt_import_metadata(
+            stored_payload,
+            storage_state=storage_state,
+            spa_id=spa_id,
+            business_unit_id=business_unit_id,
+            import_run_id=import_run_id,
+            source_row_number=source_row_number,
+            config=config,
+        )
+
+    except ClientFieldCryptoError:
+
+        raise ImportServiceError(
+            "Protected Client import metadata could not be authenticated."
+        ) from None
+
+
 def get_import_run_mapping_data(
     import_run_id,
     *,
     spa_id,
     business_unit_id,
     preview_limit=10,
+    expected_entity_type=None,
 ):
     """
     Load one durable Import Run for the column-mapping screen.
@@ -11521,7 +13215,9 @@ def get_import_run_mapping_data(
                 imported_rows,
                 skipped_rows,
                 error_rows,
-                requested_at
+                requested_at,
+                client_import_metadata_state,
+                client_import_metadata
             FROM import_runs
             WHERE import_run_id = %s
               AND spa_id = %s
@@ -11545,6 +13241,129 @@ def get_import_run_mapping_data(
         entity_type = str(
             run[0] or ""
         ).strip().lower()
+
+        if (
+            expected_entity_type is not None
+            and entity_type != expected_entity_type
+        ):
+
+            raise ImportServiceError(
+                "Import Run is not available for this import type."
+            )
+
+        protected = entity_type == "clients"
+
+        if protected and expected_entity_type != "clients":
+
+            raise ImportServiceError(
+                "Client mapping requires the Client import workflow."
+            )
+
+        config = (
+            _client_import_mapping_config(conn, cur)
+            if protected else None
+        )
+
+        client_import_revision = None
+
+        if protected:
+
+            if conn.autocommit:
+
+                raise ImportServiceError(
+                    "Protected Client import requires a transaction."
+                )
+
+            # Re-read the parent under a shared lock after
+            # authorization and readiness verification.
+            # All supported Client import writers lock
+            # the parent before mutating staged records.
+
+            try:
+
+                cur.execute(
+                    """
+                    SELECT
+                        entity_type,
+                        run_status,
+                        source_filename,
+                        source_extension,
+                        source_size_bytes,
+                        mapping_json,
+                        options_json,
+                        total_rows,
+                        valid_rows,
+                        invalid_rows,
+                        strong_duplicate_rows,
+                        possible_duplicate_rows,
+                        imported_rows,
+                        skipped_rows,
+                        error_rows,
+                        requested_at,
+                        client_import_metadata_state,
+                        client_import_metadata,
+                        client_import_revision
+                    FROM import_runs
+                    WHERE import_run_id = %s
+                      AND spa_id = %s
+                      AND business_unit_id = %s
+                      AND entity_type = 'clients'
+                    LIMIT 1
+                    FOR SHARE
+                    """,
+                    (
+                        import_run_id,
+                        spa_id,
+                        business_unit_id,
+                    ),
+                )
+
+                run = cur.fetchone()
+
+            except Exception:
+
+                raise ImportServiceError(
+                    "Protected Client import could not be loaded."
+                ) from None
+
+            if (
+                not run
+                or len(run) != 19
+                or type(run[18]) is not int
+                or not 0 < run[18] <= 9223372036854775807
+            ):
+
+                raise ImportServiceError(
+                    "Protected Client import revision is unavailable."
+                )
+
+            client_import_revision = run[18]
+
+
+            if (
+                len(run) != 19
+                or tuple(run[index] for index in (2, 5, 6))
+                    != ("Protected client import", {}, {})
+            ):
+
+                raise ImportServiceError(
+                    "Protected Client import metadata is unavailable."
+                )
+
+            metadata = _decrypt_client_import_metadata(
+                run[17],
+                storage_state=run[16],
+                spa_id=spa_id,
+                business_unit_id=business_unit_id,
+                import_run_id=import_run_id,
+                config=config,
+            )
+
+            run = list(run[:16])
+
+            run[2] = metadata["source_filename"]
+            run[5] = metadata["mapping_json"]
+            run[6] = metadata["options_json"]
 
         options_payload = (
             run[6]
@@ -11577,11 +13396,16 @@ def get_import_run_mapping_data(
             or []
         )
 
+        protected_columns = (
+            ", client_import_storage_state"
+            if protected else ""
+        )
+
         cur.execute(
-            """
+            f"""
             SELECT
                 source_row_number,
-                source_data
+                source_data{protected_columns}
             FROM import_run_rows
             WHERE import_run_id = %s
               AND spa_id = %s
@@ -11599,10 +13423,25 @@ def get_import_run_mapping_data(
 
         preview_rows = []
 
-        for (
-            source_row_number,
-            source_data,
-        ) in cur.fetchall():
+        for stored_row in cur.fetchall():
+
+            source_row_number, source_data = stored_row[:2]
+
+            if protected:
+
+                source_data = (
+                    _decrypt_client_import_mapping_payload(
+                        source_data,
+                        storage_state=stored_row[2],
+                        spa_id=spa_id,
+                        business_unit_id=business_unit_id,
+                        import_run_id=import_run_id,
+                        source_row_number=source_row_number,
+                        column="source_data",
+                        config=config,
+                    )
+                )
+
             source_data = (
                 source_data
                 if isinstance(source_data, dict)
@@ -11619,6 +13458,10 @@ def get_import_run_mapping_data(
 
         return {
             "import_run_id": import_run_id,
+            **(
+                {"client_import_revision": client_import_revision}
+                if protected else {}
+            ),
             "entity_type": entity_type,
             "display_name": profile["display_name"],
             "run_status": run[1],

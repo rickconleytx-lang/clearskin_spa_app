@@ -401,6 +401,41 @@ file_data = io.BytesIO()
 
 app = Flask(__name__)
 
+from services.client_import_upload import ClientImportRequest
+
+app.request_class = ClientImportRequest
+
+
+@app.after_request
+def _protect_client_import_response_cache(response):
+    """Prevent sensitive import responses from being cached."""
+
+    path = request.path
+
+    if (
+        path == "/imports/clients"
+        or path.startswith("/imports/clients/")
+        or path.startswith("/imports/records/")
+        or request.endpoint in {
+            "client_import_upload",
+            "client_import_mapping",
+            "client_import_approved_rows",
+            "import_run_records",
+            "import_run_record_details",
+        }
+    ):
+
+        response.headers["Cache-Control"] = (
+            "no-store, private, max-age=0"
+        )
+
+        response.headers["Pragma"] = "no-cache"
+        response.headers["Expires"] = "0"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+
+    return response
+
+
 
 if os.environ.get("RENDER"):
     app.secret_key = os.environ.get("SECRET_KEY")
@@ -561,6 +596,25 @@ def build_q_launch_items():
 
 
 
+
+
+@app.context_processor
+def _client_field_indicator_context():
+    def active_fields():
+        import os
+
+        from services.client_field_indicators import (
+            get_active_encrypted_health_fields,
+        )
+
+        return get_active_encrypted_health_fields(
+            get_db_connection,
+            os.environ,
+        )
+
+    return {
+        "psp_active_encrypted_health_fields": active_fields,
+    }
 
 
 @app.context_processor
@@ -96377,15 +96431,193 @@ def delete_business_loan(loan_id):
 #   CLIENT EXPORT
 #  ------------------------------------
 
+def _client_export_csv_cell(value):
+    """Reduce spreadsheet formula injection risks in CSV."""
+
+    if not isinstance(value, str) or not value:
+        return value
+
+    index = 0
+
+    # Inspect leading whitespace and Unicode BOM characters
+    # without using a regular expression.
+
+    while index < len(value):
+
+        character = value[index]
+
+        if character in ("\t", "\r", "\n"):
+            return "'" + value
+
+        if character.isspace() or character == "\ufeff":
+            index += 1
+            continue
+
+        break
+
+    dangerous_prefixes = (
+        "=", "+", "-", "@",
+        "\uff1d", "\uff0b", "\uff0d", "\uff20",
+    )
+
+    if value[index:].startswith(dangerous_prefixes):
+        return "'" + value
+
+    return value
+
+
+def _build_client_export_excel(headers, rows):
+    """Generate a client XLSX without temporary worksheet files."""
+
+    import io
+    import xlsxwriter
+
+    if len(headers) != 39:
+        raise ValueError(
+            "Unexpected client export column structure."
+        )
+
+    file_data = io.BytesIO()
+
+    try:
+        workbook = xlsxwriter.Workbook(
+            file_data,
+            {
+                "in_memory": True,
+                "strings_to_formulas": False,
+                "strings_to_urls": False,
+                "strings_to_numbers": False,
+            },
+        )
+
+        worksheet = workbook.add_worksheet("Clients")
+
+        blank_format = workbook.add_format()
+
+        max_lengths = [0] * 39
+
+        def write_row(row_number, values):
+
+            if len(values) != 39:
+                raise ValueError(
+                    "Unexpected client export row structure."
+                )
+
+            if row_number >= 1048576:
+                raise ValueError(
+                    "Client export exceeds Excel row capacity."
+                )
+
+            for column, value in enumerate(values):
+
+                if isinstance(value, str):
+
+                    if len(value.encode("utf-16-le")) // 2 > 32767:
+                        raise ValueError(
+                            "Client export value exceeds "
+                            "Excel cell capacity."
+                        )
+
+                    result = worksheet.write_string(
+                        row_number,
+                        column,
+                        value,
+                    )
+
+                elif value is None:
+
+                    result = worksheet.write_blank(
+                        row_number,
+                        column,
+                        None,
+                        blank_format,
+                    )
+
+                else:
+
+                    result = worksheet.write(
+                        row_number,
+                        column,
+                        value,
+                    )
+
+                if result != 0:
+                    raise ValueError(
+                        "Client spreadsheet cell write failed."
+                    )
+
+                length = (
+                    0 if value is None
+                    else len(str(value))
+                )
+
+                max_lengths[column] = max(
+                    max_lengths[column],
+                    length,
+                )
+
+        write_row(0, headers)
+
+        for row_number, values in enumerate(rows, 1):
+            write_row(row_number, values)
+
+        for column, length in enumerate(max_lengths):
+
+            if worksheet.set_column(
+                column,
+                column,
+                min(length + 2, 60),
+            ) != 0:
+                raise ValueError(
+                    "Client spreadsheet column sizing failed."
+                )
+
+        workbook.close()
+
+        file_data.seek(0)
+
+        return file_data
+
+    except Exception:
+
+        file_data.close()
+
+        raise
+
+
 def _load_client_export_rows(
     *,
     spa_id,
     business_unit_id,
 ):
+    from services.client_field_crypto import (
+        ClientFieldCryptoError,
+    )
+
+    from services.client_field_readiness import (
+        require_client_encryption_ready,
+    )
+
+    from services.client_field_storage import (
+        decrypt_health_fields,
+    )
+
     conn = get_db_connection()
-    cur = conn.cursor()
+    cur = None
 
     try:
+        if conn.autocommit:
+            raise ClientFieldCryptoError(
+                "Protected export requires a transaction."
+            )
+
+        cur = conn.cursor()
+
+        config = require_client_encryption_ready(
+            cur,
+            os.environ,
+        )
+
         profile = get_workspace_import_profile(
             cur,
             spa_id=spa_id,
@@ -96435,7 +96667,11 @@ def _load_client_export_rows(
                 chp.last_facial_date,
                 chp.notes1,
                 chp.notes2,
-                chp.notes3
+                chp.notes3,
+
+                c.client_id,
+                chp.health_profile_id,
+                chp.client_field_storage_state
 
             FROM clients c
 
@@ -96465,18 +96701,69 @@ def _load_client_export_rows(
             ),
         )
 
-        rows = cur.fetchall()
+        stored_rows = cur.fetchall()
+        rows = []
+
+        for stored in stored_rows:
+
+            if len(stored) != 42:
+                raise ClientFieldCryptoError(
+                    "Unexpected protected export row structure."
+                )
+
+            values = list(stored[:39])
+
+            client_id = stored[39]
+            health_profile_id = stored[40]
+            storage_state = stored[41]
+
+            if health_profile_id is None:
+
+                if (
+                    storage_state is not None
+                    or values[24] is not None
+                    or values[25] is not None
+                ):
+                    raise ClientFieldCryptoError(
+                        "Inconsistent protected export record."
+                    )
+
+            else:
+
+                decrypted = decrypt_health_fields(
+                    {
+                        "allergies": values[24],
+                        "medications": values[25],
+                    },
+                    storage_state=storage_state,
+                    spa_id=spa_id,
+                    client_id=client_id,
+                    config=config,
+                )
+
+                values[24] = decrypted["allergies"]
+                values[25] = decrypted["medications"]
+
+            rows.append(tuple(values))
 
         headers = [
             field["label"]
             for field in profile["fields"]
         ]
 
+        if len(headers) != 39:
+            raise ClientFieldCryptoError(
+                "Unexpected client export column structure."
+            )
+
         return headers, rows
 
     finally:
-        cur.close()
-        conn.close()
+        try:
+            if cur is not None:
+                cur.close()
+        finally:
+            conn.close()
 
 
 def _client_export_row_values(row):
@@ -96594,31 +96881,60 @@ def export_clients_csv():
         )
         return redirect(url_for("client_management"))
 
-    headers, rows = _load_client_export_rows(
-        spa_id=spa_id,
-        business_unit_id=business_unit_id,
-    )
+    try:
 
-    output = io.StringIO()
-    writer = csv.writer(output)
-    writer.writerow(headers)
-
-    for row in rows:
-        writer.writerow(
-            _client_export_row_values(row)
+        headers, rows = _load_client_export_rows(
+            spa_id=spa_id,
+            business_unit_id=business_unit_id,
         )
 
-    csv_data = output.getvalue()
-    output.close()
+        with io.StringIO(newline="") as output:
 
-    return Response(
-        csv_data,
-        mimetype="text/csv",
-        headers={
-            "Content-Disposition":
-                "attachment; filename=clients_export.csv"
-        },
-    )
+            writer = csv.writer(
+                output,
+                quoting=csv.QUOTE_ALL,
+            )
+
+            writer.writerow([
+                _client_export_csv_cell(value)
+                for value in headers
+            ])
+
+            for row in rows:
+
+                writer.writerow([
+                    _client_export_csv_cell(value)
+                    for value in _client_export_row_values(row)
+                ])
+
+            csv_data = output.getvalue()
+
+        return Response(
+            csv_data,
+            mimetype="text/csv",
+            headers={
+                "Content-Disposition":
+                    "attachment; filename=clients_export.csv",
+                "Cache-Control":
+                    "no-store, private, max-age=0",
+                "Pragma": "no-cache",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+    except Exception:
+
+        app.logger.warning(
+            "Protected client CSV export failed."
+        )
+
+        flash(
+            "Client export could not be completed. "
+            "Please try again or contact support.",
+            "error",
+        )
+
+        return redirect(url_for("client_management"))
 
 
 @app.route("/clients/export/excel")
@@ -96638,54 +96954,57 @@ def export_clients_excel():
         )
         return redirect(url_for("client_management"))
 
-    headers, rows = _load_client_export_rows(
-        spa_id=spa_id,
-        business_unit_id=business_unit_id,
-    )
+    try:
 
-    wb = Workbook()
-    ws = wb.active
-    ws.title = "Clients"
-
-    ws.append(headers)
-
-    for row in rows:
-        ws.append(
-            _client_export_row_values(row)
+        headers, rows = _load_client_export_rows(
+            spa_id=spa_id,
+            business_unit_id=business_unit_id,
         )
 
-    for column in ws.columns:
-        max_length = 0
-        column_letter = column[0].column_letter
+        file_data = _build_client_export_excel(
+            headers,
+            (
+                _client_export_row_values(row)
+                for row in rows
+            ),
+        )
 
-        for cell in column:
-            value = (
-                ""
-                if cell.value is None
-                else str(cell.value)
-            )
-            max_length = max(
-                max_length,
-                len(value),
-            )
+        response = send_file(
+            file_data,
+            as_attachment=True,
+            download_name="clients_export.xlsx",
+            conditional=False,
+            mimetype=(
+                "application/vnd.openxmlformats-officedocument."
+                "spreadsheetml.sheet"
+            ),
+        )
 
-        ws.column_dimensions[
-            column_letter
-        ].width = min(max_length + 2, 60)
+        response.headers["Cache-Control"] = (
+            "no-store, private, max-age=0"
+        )
 
-    file_data = io.BytesIO()
-    wb.save(file_data)
-    file_data.seek(0)
+        response.headers["Pragma"] = "no-cache"
 
-    return send_file(
-        file_data,
-        as_attachment=True,
-        download_name="clients_export.xlsx",
-        mimetype=(
-            "application/vnd.openxmlformats-officedocument."
-            "spreadsheetml.sheet"
-        ),
-    )
+        response.headers["X-Content-Type-Options"] = (
+            "nosniff"
+        )
+
+        return response
+
+    except Exception:
+
+        app.logger.warning(
+            "Protected client Excel export failed."
+        )
+
+        flash(
+            "Client export could not be completed. "
+            "Please try again or contact support.",
+            "error",
+        )
+
+        return redirect(url_for("client_management"))
 
 
 @app.route("/client_management")
@@ -98452,6 +98771,21 @@ def client_full_record_preview():
 @login_required
 @spa_required
 def edit_client_full(client_id):
+    from flask import make_response
+
+    from services.client_field_crypto import (
+        ClientFieldCryptoError,
+    )
+
+    from services.client_field_readiness import (
+        require_client_encryption_ready,
+    )
+
+    from services.client_field_storage import (
+        decrypt_health_fields,
+        encrypt_health_fields,
+    )
+
     spa_id = current_spa_id()
     business_unit_id = current_business_unit_id()
 
@@ -98463,10 +98797,40 @@ def edit_client_full(client_id):
         )
         return redirect(url_for("client_management"))
 
-    conn = get_db_connection()
-    cur = conn.cursor()
+    is_post = request.method == "POST"
+    conn = None
+    cur = None
 
     try:
+        if is_post:
+            csrf_tokens = request.form.getlist(
+                "security_csrf_token"
+            )
+
+            if (
+                len(csrf_tokens) != 1
+                or len(csrf_tokens[0]) != 43
+                or not csrf_tokens[0].isascii()
+                or not _security_form_csrf_valid(
+                    csrf_tokens[0]
+                )
+            ):
+                flash(
+                    "Security verification failed. "
+                    "Please reopen the client record.",
+                    "error",
+                )
+                return redirect(url_for("client_management"))
+
+        conn = get_db_connection()
+
+        if conn.autocommit:
+            raise ClientFieldCryptoError(
+                "Protected operation requires a transaction."
+            )
+
+        cur = conn.cursor()
+
         # Verify the client belongs to the current workspace first
         cur.execute("""
             SELECT
@@ -98489,12 +98853,16 @@ def edit_client_full(client_id):
                 active_client,
                 created_at,
                 updated_at,
-                business_unit_id
+                business_unit_id,
+                spa_id,
+                xmin::text
             FROM clients
             WHERE client_id = %s
               AND spa_id = %s
               AND business_unit_id = %s
-        """, (
+        """ + (
+            " FOR UPDATE" if is_post else " FOR SHARE"
+        ), (
             client_id,
             spa_id,
             business_unit_id
@@ -98506,6 +98874,32 @@ def edit_client_full(client_id):
             return redirect(url_for("client_management"))
 
         client_business_unit_id = client[19]
+        client_spa_id = client[20]
+        client_row_revision = client[21]
+
+        # Preserve the original template tuple contract.
+        client = client[:20]
+
+        config = require_client_encryption_ready(
+            cur,
+            os.environ,
+        )
+
+        encryption_context = {
+            "spa_id": client_spa_id,
+            "client_id": client_id,
+            "config": config,
+        }
+
+        revision_prefix = (
+            f"{client_spa_id}:"
+            f"{client_business_unit_id}:"
+            f"{client_id}:"
+        )
+
+        client_record_revision = (
+            revision_prefix + client_row_revision
+        )
 
         cur.execute("""
             SELECT
@@ -98532,13 +98926,68 @@ def edit_client_full(client_id):
                 notes2,
                 notes3,
                 last_updated,
-                created_at
+                created_at,
+                client_field_storage_state,
+                xmin::text
             FROM client_health_profile
             WHERE client_id = %s
               AND spa_id = %s
-        """, (client_id, spa_id))
+        """ + (
+            " FOR UPDATE" if is_post else " FOR SHARE"
+        ), (client_id, spa_id))
 
-        health = cur.fetchone()
+        stored_health = cur.fetchone()
+
+        health = None
+        previous_values = None
+
+        if stored_health is not None:
+
+            previous_values = decrypt_health_fields(
+                {
+                    "allergies": stored_health[7],
+                    "medications": stored_health[8],
+                },
+                storage_state=stored_health[24],
+                **encryption_context,
+            )
+
+            health_values = list(stored_health[:24])
+
+            health_values[7] = previous_values["allergies"]
+            health_values[8] = previous_values["medications"]
+
+            health = tuple(health_values)
+
+            profile_revision = (
+                revision_prefix
+                + f"{stored_health[0]}:"
+                + stored_health[25]
+            )
+
+        else:
+            profile_revision = revision_prefix + "new"
+
+        if is_post:
+
+            if (
+                request.form.getlist(
+                    "client_record_revision"
+                ) != [client_record_revision]
+                or request.form.getlist(
+                    "client_health_revision"
+                ) != [profile_revision]
+            ):
+                flash(
+                    "This client record may have changed. "
+                    "Please reopen it and review your changes.",
+                    "error",
+                )
+
+                return redirect(url_for(
+                    "edit_client_full",
+                    client_id=client_id,
+                ))
         duplicate_matches = []
 
         client_information_labels = (
@@ -98556,6 +99005,31 @@ def edit_client_full(client_id):
                 business_unit_id=business_unit_id,
             )
         )
+
+        def render_protected_form(template_name, **context):
+
+            security_csrf_token = _security_form_csrf_token()
+
+            if not security_csrf_token:
+                raise ClientFieldCryptoError(
+                    "Protected form security unavailable."
+                )
+
+            response = make_response(render_template(
+                template_name,
+                security_csrf_token=security_csrf_token,
+                client_record_revision=client_record_revision,
+                profile_revision=profile_revision,
+                **context,
+            ))
+
+            response.headers["Cache-Control"] = (
+                "no-store, private, max-age=0"
+            )
+
+            response.headers["Pragma"] = "no-cache"
+
+            return response
 
         def load_full_client_options():
             cur.execute("""
@@ -98631,8 +99105,30 @@ def edit_client_full(client_id):
             fitzpatrick_id = request.form.get("fitzpatrick_id") or None
             skin_concerns = request.form.get("skin_concerns", "").strip()
             skin_conditions = request.form.get("skin_conditions", "").strip()
-            allergies = request.form.get("allergies", "").strip()
-            medications = request.form.get("medications", "").strip()
+            submitted_protected = {}
+
+            for column in ("allergies", "medications"):
+
+                values = request.form.getlist(column)
+
+                if len(values) != 1:
+                    raise ClientFieldCryptoError(
+                        "Protected form values are incomplete."
+                    )
+
+                value = values[0]
+
+                if (
+                    previous_values is not None
+                    and previous_values[column] is None
+                    and value == ""
+                ):
+                    value = None
+
+                submitted_protected[column] = value
+
+            allergies = submitted_protected["allergies"]
+            medications = submitted_protected["medications"]
             current_medical_conditions = request.form.get("current_medical_conditions", "").strip()
             past_medical_treatments = request.form.get("past_medical_treatments", "").strip()
 
@@ -98787,7 +99283,7 @@ def edit_client_full(client_id):
                     referral_sources
                 ) = load_full_client_options()
 
-                return render_template(
+                return render_protected_form(
                     "edit_client_full.html",
             client_information_labels=(
                 client_information_labels
@@ -98809,6 +99305,11 @@ def edit_client_full(client_id):
                         duplicate_matches
                     )
                 )
+
+            storage_state, encrypted = encrypt_health_fields(
+                submitted_protected,
+                **encryption_context,
+            )
 
             # ----- update clients -----
             cur.execute("""
@@ -98834,6 +99335,7 @@ def edit_client_full(client_id):
                 WHERE client_id = %s
                   AND spa_id = %s
                   AND business_unit_id = %s
+                  AND xmin::text = %s
             """, (
                 first_name,
                 last_name,
@@ -98853,24 +99355,17 @@ def edit_client_full(client_id):
                 active_client,
                 client_id,
                 spa_id,
-                business_unit_id
+                business_unit_id,
+                client_row_revision
             ))
 
-            if cur.rowcount == 0:
+            if cur.rowcount != 1:
                 conn.rollback()
                 flash("Client not found.", "error")
                 return redirect(url_for("client_management"))
 
-            # ----- check whether health profile exists -----
-            cur.execute("""
-                SELECT health_profile_id
-                FROM client_health_profile
-                WHERE client_id = %s
-                  AND spa_id = %s
-            """, (client_id, spa_id))
-            existing_health = cur.fetchone()
-
-            if existing_health:
+            # Use the authenticated and locked health row.
+            if stored_health is not None:
                 # update existing health profile
                 cur.execute("""
                     UPDATE client_health_profile
@@ -98895,17 +99390,20 @@ def edit_client_full(client_id):
                         notes1 = %s,
                         notes2 = %s,
                         notes3 = %s,
+                        client_field_storage_state = %s,
                         last_updated = CURRENT_DATE
                     WHERE client_id = %s
                       AND spa_id = %s
+                      AND client_field_storage_state = 1
+                      AND xmin::text = %s
                 """, (
                     sex,
                     skin_type_id,
                     fitzpatrick_id,
                     skin_concerns,
                     skin_conditions,
-                    allergies,
-                    medications,
+                    encrypted["allergies"],
+                    encrypted["medications"],
                     current_medical_conditions,
                     past_medical_treatments,
                     recent_injections,
@@ -98919,8 +99417,10 @@ def edit_client_full(client_id):
                     health_notes1,
                     health_notes2,
                     health_notes3,
+                    storage_state,
                     client_id,
-                    spa_id
+                    spa_id,
+                    stored_health[25]
                 ))
             else:
                 # insert new health profile
@@ -98948,13 +99448,14 @@ def edit_client_full(client_id):
                         notes1,
                         notes2,
                         notes3,
+                        client_field_storage_state,
                         last_updated,
                         created_at
                     )
                     VALUES (
                         %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
                         %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                        CURRENT_DATE, CURRENT_TIMESTAMP
+                        %s, CURRENT_DATE, CURRENT_TIMESTAMP
                     )
                 """, (
                     spa_id,
@@ -98964,8 +99465,8 @@ def edit_client_full(client_id):
                     fitzpatrick_id,
                     skin_concerns,
                     skin_conditions,
-                    allergies,
-                    medications,
+                    encrypted["allergies"],
+                    encrypted["medications"],
                     current_medical_conditions,
                     past_medical_treatments,
                     recent_injections,
@@ -98978,17 +99479,35 @@ def edit_client_full(client_id):
                     last_facial_date,
                     health_notes1,
                     health_notes2,
-                    health_notes3
+                    health_notes3,
+                    storage_state
                 ))
+
+            if cur.rowcount != 1:
+                raise ClientFieldCryptoError(
+                    "Unexpected protected record update count."
+                )
 
             conn.commit()
 
-            _sync_saved_client_to_square_after_commit(
-                spa_id,
-                business_unit_id,
-                client_id,
-                "edit",
-            )
+            try:
+                _sync_saved_client_to_square_after_commit(
+                    spa_id,
+                    business_unit_id,
+                    client_id,
+                    "edit",
+                )
+
+            except Exception:
+                app.logger.warning(
+                    "Post-commit client synchronization failed."
+                )
+
+                flash(
+                    "Client saved successfully, but external "
+                    "synchronization could not be completed.",
+                    "warning",
+                )
 
             flash(
                 "Client record updated successfully.",
@@ -99005,7 +99524,7 @@ def edit_client_full(client_id):
             referral_sources
         ) = load_full_client_options()
 
-        return render_template(
+        return render_protected_form(
             "edit_client_full.html",
             client_information_labels=(
                 client_information_labels
@@ -99022,14 +99541,45 @@ def edit_client_full(client_id):
             duplicate_matches=duplicate_matches
         )
 
-    except Exception as e:
-        conn.rollback()
-        flash(f"Error updating client record: {e}", "error")
+    except Exception:
+
+        app.logger.warning(
+            "Protected full client operation failed."
+        )
+
+        flash(
+            "Client information could not be processed. "
+            "Please try again or contact support.",
+            "error",
+        )
+
         return redirect(url_for("client_management"))
 
     finally:
-        cur.close()
-        conn.close()
+
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                app.logger.warning(
+                    "Protected client transaction cleanup failed."
+                )
+
+        if cur is not None:
+            try:
+                cur.close()
+            except Exception:
+                app.logger.warning(
+                    "Protected client cursor cleanup failed."
+                )
+
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                app.logger.warning(
+                    "Protected client connection cleanup failed."
+                )
 
 
 
@@ -107041,14 +107591,51 @@ def client_import_upload():
         return redirect(url_for("import_center"))
 
     if request.method == "POST":
-        submitted_token = request.form.get(
-            "security_csrf_token",
-            "",
-        )
-        if not _security_form_csrf_valid(submitted_token):
+        if request.mimetype != "multipart/form-data":
+
             abort(400)
 
-        uploaded_file = request.files.get("import_file")
+        submitted_tokens = request.form.getlist(
+            "security_csrf_token"
+        )
+
+        if (
+            len(submitted_tokens) != 1
+            or len(submitted_tokens[0]) != 43
+            or not submitted_tokens[0].isascii()
+            or not _security_form_csrf_valid(
+                submitted_tokens[0]
+            )
+        ):
+
+            abort(400)
+
+        uploaded_files = request.files.getlist(
+            "import_file"
+        )
+
+        if (
+            set(request.form.keys())
+                != {"security_csrf_token"}
+            or set(request.files.keys())
+                != {"import_file"}
+            or len(uploaded_files) != 1
+        ):
+
+            abort(400)
+
+        uploaded_file = uploaded_files[0]
+
+        if not str(uploaded_file.filename or "").strip():
+
+            flash(
+                "Choose a CSV or Excel file to import.",
+                "error",
+            )
+
+            return redirect(
+                url_for("client_import_upload")
+            )
 
         try:
             import_run = create_import_run(
@@ -107059,7 +107646,39 @@ def client_import_upload():
                 requested_by=session.get("user_id"),
             )
         except ImportServiceError as exc:
-            flash(str(exc), "error")
+            message = str(exc)
+
+            if message in {
+                'Invalid Excel archive data.',
+                'Invalid Excel archive directory.',
+                'Invalid Excel archive member.',
+                'Invalid Excel workbook data.',
+                'Invalid Excel package data.',
+                'Unsupported Excel archive compression.',
+                'Unsupported Excel archive member.',
+                'Unsupported Excel archive signature.',
+                'Unsupported Excel manifest content type.',
+                'Unsupported Excel manifest default type.',
+                'Unsupported Excel relationship type.',
+                'Unsupported Excel relationship source.',
+                'Unsupported Excel external relationship.',
+                'Unsupported Excel workbook metadata.',
+                'Unsupported Excel metadata part.',
+                'Unsupported Excel defined-name feature.',
+                'Unsupported Excel custom table styles.',
+                'Unsupported Excel stylesheet attribute.',
+                'Unsupported Excel stylesheet collection.',
+                'Unsupported Excel stylesheet extension.',
+                'Unsupported Excel stylesheet root attributes.',
+                'Unsupported Excel XML declaration.',
+                'Unsupported Excel XML encoding.',
+                'Excel workbook contains unsupported or invalid data.',
+            }:
+                message = (
+                    "We couldn't read this Excel workbook. Please try saving it as a standard Excel Workbook (.xlsx) or CSV (.csv), then upload it again."
+                )
+
+            flash(message, "error")
         else:
             return redirect(
                 url_for(
@@ -107104,11 +107723,54 @@ def client_import_mapping(import_run_id):
         )
         return redirect(url_for("import_center"))
 
+    if request.method == "POST":
+
+        submitted_tokens = request.form.getlist(
+            "security_csrf_token"
+        )
+
+        if (
+            len(submitted_tokens) != 1
+            or len(submitted_tokens[0]) != 43
+            or not submitted_tokens[0].isascii()
+            or not _security_form_csrf_valid(submitted_tokens[0])
+        ):
+
+            abort(400)
+
+        from services.client_import_revision import (
+            parse_client_import_revision_token,
+        )
+
+        expected_revision = parse_client_import_revision_token(
+            request.form.getlist("expected_revision"),
+            spa_id=spa_id,
+            business_unit_id=business_unit_id,
+            import_run_id=import_run_id,
+        )
+
+        if expected_revision is None:
+
+            flash(
+                "A current Client Import revision is required. "
+                "Please refresh the page and try again.",
+                "error",
+            )
+
+            return redirect(
+                url_for(
+                    "client_import_mapping",
+                    import_run_id=import_run_id,
+                )
+            )
+
+
     try:
         import_data = get_import_run_mapping_data(
             import_run_id,
             spa_id=spa_id,
             business_unit_id=business_unit_id,
+            expected_entity_type="clients",
         )
     except ImportServiceError as exc:
         flash(str(exc), "error")
@@ -107122,12 +107784,30 @@ def client_import_mapping(import_run_id):
         return redirect(url_for("import_center"))
 
     if request.method == "POST":
-        submitted_token = request.form.get(
-            "security_csrf_token",
-            "",
+
+        current_revision = import_data.get(
+            "client_import_revision"
         )
-        if not _security_form_csrf_valid(submitted_token):
-            abort(400)
+
+        if (
+            type(current_revision) is not int
+            or not 0 < current_revision <= 9223372036854775807
+            or current_revision != expected_revision
+        ):
+
+            flash(
+                "This Client Import has been updated since you "
+                "opened this page. Please refresh and review "
+                "the latest information before continuing.",
+                "error",
+            )
+
+            return redirect(
+                url_for(
+                    "client_import_mapping",
+                    import_run_id=import_run_id,
+                )
+            )
 
         mapping = []
 
@@ -107154,6 +107834,8 @@ def client_import_mapping(import_run_id):
                 spa_id=spa_id,
                 business_unit_id=business_unit_id,
                 mapping=mapping,
+                expected_entity_type="clients",
+                expected_revision=expected_revision,
             )
         except ImportServiceError as exc:
             flash(str(exc), "error")
@@ -107165,6 +107847,28 @@ def client_import_mapping(import_run_id):
                     import_run_id=import_run_id,
                 )
             )
+
+    from services.client_import_revision import (
+        format_client_import_revision_token,
+    )
+
+    revision_token = format_client_import_revision_token(
+        spa_id=spa_id,
+        business_unit_id=business_unit_id,
+        import_run_id=import_run_id,
+        revision=import_data.get("client_import_revision"),
+    )
+
+    if revision_token is None:
+
+        flash(
+            "Protected Client Import revision is unavailable.",
+            "error",
+        )
+
+        return redirect(url_for("import_center"))
+
+    import_data["client_import_revision_token"] = revision_token
 
     return render_template(
         "import_mapping.html",
@@ -108013,14 +108717,35 @@ def import_run_records(import_run_id):
             import_run_id,
             spa_id=spa_id,
             business_unit_id=business_unit_id,
+            authorize_entity=_require_import_run_entity_access,
         )
     except ImportServiceError as exc:
         flash(str(exc), "error")
         return redirect(url_for("dashboard"))
 
-    _require_import_run_entity_access(import_data)
-
     if import_data.get("entity_type") == "clients":
+        from services.client_import_revision import (
+            format_client_import_revision_token,
+        )
+
+        revision_token = format_client_import_revision_token(
+            spa_id=spa_id,
+            business_unit_id=business_unit_id,
+            import_run_id=import_run_id,
+            revision=import_data.get("client_import_revision"),
+        )
+
+        if revision_token is None:
+
+            flash(
+                "Protected Client Import revision is unavailable.",
+                "error",
+            )
+
+            return redirect(url_for("dashboard"))
+
+        import_data["client_import_revision_token"] = revision_token
+
         template_name = "import_run_clients.html"
     else:
         template_name = "import_run_records.html"
@@ -108059,13 +108784,17 @@ def client_import_approved_rows(import_run_id):
         )
         return redirect(url_for("dashboard"))
 
-    submitted_csrf_token = request.form.get(
-        "security_csrf_token",
-        "",
+    submitted_csrf_tokens = request.form.getlist(
+        "security_csrf_token"
     )
 
-    if not _security_form_csrf_valid(
-        submitted_csrf_token
+    if (
+        len(submitted_csrf_tokens) != 1
+        or len(submitted_csrf_tokens[0]) != 43
+        or not submitted_csrf_tokens[0].isascii()
+        or not _security_form_csrf_valid(
+            submitted_csrf_tokens[0]
+        )
     ):
         flash(
             "Your security token expired or could not be verified. "
@@ -108079,11 +108808,39 @@ def client_import_approved_rows(import_run_id):
             )
         )
 
+    from services.client_import_revision import (
+        parse_client_import_revision_token,
+    )
+
+    expected_revision = parse_client_import_revision_token(
+        request.form.getlist("expected_revision"),
+        spa_id=spa_id,
+        business_unit_id=business_unit_id,
+        import_run_id=import_run_id,
+    )
+
+    if expected_revision is None:
+
+        flash(
+            "A current Client Import revision is required. "
+            "Please refresh the page and try again.",
+            "error",
+        )
+
+        return redirect(
+            url_for(
+                "import_run_records",
+                import_run_id=import_run_id,
+            )
+        )
+
+
     try:
         result = process_client_import_packet(
             import_run_id,
             spa_id=spa_id,
             business_unit_id=business_unit_id,
+            expected_revision=expected_revision,
         )
 
     except ImportServiceError as exc:
@@ -108139,13 +108896,17 @@ def client_import_bulk_review(import_run_id):
         )
         return redirect(url_for("dashboard"))
 
-    submitted_csrf_token = request.form.get(
-        "security_csrf_token",
-        "",
+    submitted_csrf_tokens = request.form.getlist(
+        "security_csrf_token"
     )
 
-    if not _security_form_csrf_valid(
-        submitted_csrf_token
+    if (
+        len(submitted_csrf_tokens) != 1
+        or len(submitted_csrf_tokens[0]) != 43
+        or not submitted_csrf_tokens[0].isascii()
+        or not _security_form_csrf_valid(
+            submitted_csrf_tokens[0]
+        )
     ):
         flash(
             "Your security token expired or could not be verified. "
@@ -108164,12 +108925,40 @@ def client_import_bulk_review(import_run_id):
         or ""
     ).strip().lower()
 
+    from services.client_import_revision import (
+        parse_client_import_revision_token,
+    )
+
+    expected_revision = parse_client_import_revision_token(
+        request.form.getlist("expected_revision"),
+        spa_id=spa_id,
+        business_unit_id=business_unit_id,
+        import_run_id=import_run_id,
+    )
+
+    if expected_revision is None:
+
+        flash(
+            "A current Client Import revision is required. "
+            "Please refresh the page and try again.",
+            "error",
+        )
+
+        return redirect(
+            url_for(
+                "import_run_records",
+                import_run_id=import_run_id,
+            )
+        )
+
+
     try:
         if action == "discard_all_remaining":
             result = discard_client_import_review_rows(
                 import_run_id,
                 spa_id=spa_id,
                 business_unit_id=business_unit_id,
+                expected_revision=expected_revision,
                 import_run_row_ids=None,
             )
 
@@ -108182,6 +108971,7 @@ def client_import_bulk_review(import_run_id):
                 import_run_id,
                 spa_id=spa_id,
                 business_unit_id=business_unit_id,
+                expected_revision=expected_revision,
                 import_run_row_ids=selected_row_ids,
             )
 
@@ -108232,13 +109022,17 @@ def client_import_review_row(
         )
         return redirect(url_for("dashboard"))
 
-    submitted_csrf_token = request.form.get(
-        "security_csrf_token",
-        "",
+    submitted_csrf_tokens = request.form.getlist(
+        "security_csrf_token"
     )
 
-    if not _security_form_csrf_valid(
-        submitted_csrf_token
+    if (
+        len(submitted_csrf_tokens) != 1
+        or len(submitted_csrf_tokens[0]) != 43
+        or not submitted_csrf_tokens[0].isascii()
+        or not _security_form_csrf_valid(
+            submitted_csrf_tokens[0]
+        )
     ):
         flash(
             "Your security token expired or could not be verified. "
@@ -108257,6 +109051,33 @@ def client_import_review_row(
         or ""
     ).strip().lower()
 
+    from services.client_import_revision import (
+        parse_client_import_revision_token,
+    )
+
+    expected_revision = parse_client_import_revision_token(
+        request.form.getlist("expected_revision"),
+        spa_id=spa_id,
+        business_unit_id=business_unit_id,
+        import_run_id=import_run_id,
+    )
+
+    if expected_revision is None:
+
+        flash(
+            "A current Client Import revision is required. "
+            "Please refresh the page and try again.",
+            "error",
+        )
+
+        return redirect(
+            url_for(
+                "import_run_records",
+                import_run_id=import_run_id,
+            )
+        )
+
+
     try:
         result = update_client_import_review_decision(
             import_run_id,
@@ -108264,6 +109085,7 @@ def client_import_review_row(
             decision=decision,
             spa_id=spa_id,
             business_unit_id=business_unit_id,
+            expected_revision=expected_revision,
         )
 
     except ImportServiceError as exc:
@@ -125271,6 +126093,21 @@ def reports_range():
 @login_required
 @spa_required
 def client_health_profile(client_id):
+    from flask import make_response
+
+    from services.client_field_crypto import (
+        ClientFieldCryptoError,
+    )
+
+    from services.client_field_readiness import (
+        require_client_encryption_ready,
+    )
+
+    from services.client_field_storage import (
+        decrypt_health_fields,
+        encrypt_health_fields,
+    )
+
     spa_id = current_spa_id()
     business_unit_id = current_business_unit_id()
 
@@ -125278,128 +126115,101 @@ def client_health_profile(client_id):
         flash(
             "A valid Provider Workspace is required "
             "to view client health information.",
-            "error"
+            "error",
         )
         return redirect(url_for("clients_home"))
 
-    appointment_id = request.args.get("appointment_id") or request.form.get("appointment_id")
-    selected_date = request.args.get("date") or request.form.get("date")
+    appointment_id = (
+        request.args.get("appointment_id")
+        or request.form.get("appointment_id")
+    )
 
-    conn = get_db_connection()
-    cur = conn.cursor()
+    selected_date = (
+        request.args.get("date")
+        or request.form.get("date")
+    )
 
-    cur.execute("""
-        SELECT
-            client_id,
-            first_name,
-            last_name,
-            spa_id,
-            business_unit_id
-        FROM clients
-        WHERE client_id = %s
-          AND spa_id = %s
-          AND business_unit_id = %s
-    """, (
-        client_id,
-        spa_id,
-        business_unit_id
-    ))
-    client = cur.fetchone()
+    is_post = request.method == "POST"
 
-    if not client:
-        cur.close()
-        conn.close()
-        flash("Client not found or not authorized.", "error")
-        return redirect(url_for("clients_home"))
+    conn = None
 
-    client_spa_id = client[3]
+    try:
+        if is_post:
 
-    if request.method == "POST":
-        sex = request.form.get("sex") or None
-        skin_type_id = request.form.get("skin_type_id") or None
-        fitzpatrick_id = request.form.get("fitzpatrick_id") or None
-        skin_concerns = request.form.get("skin_concerns")
-        skin_conditions = request.form.get("skin_conditions")
-        allergies = request.form.get("allergies")
-        medications = request.form.get("medications")
-        current_medical_conditions = request.form.get("current_medical_conditions")
-        past_medical_treatments = request.form.get("past_medical_treatments")
+            csrf_tokens = request.form.getlist(
+                "security_csrf_token"
+            )
 
-        recent_injections = parse_bool(
-            request.form.get("recent_injections")
-        )
-        recent_laser = parse_bool(
-            request.form.get("recent_laser")
-        )
-        pregnant = parse_bool(
-            request.form.get("pregnant")
-        )
-        nursing = parse_bool(
-            request.form.get("nursing")
-        )
-        using_retinol = parse_bool(
-            request.form.get("using_retinol")
-        )
-        using_accutane = parse_bool(
-            request.form.get("using_accutane")
-        )
+            if (
+                len(csrf_tokens) != 1
+                or len(csrf_tokens[0]) != 43
+                or not csrf_tokens[0].isascii()
+                or not _security_form_csrf_valid(
+                    csrf_tokens[0]
+                )
+            ):
+                flash(
+                    "Security verification failed. "
+                    "Please reopen the client profile.",
+                    "error",
+                )
+                return redirect(url_for("clients_home"))
 
-        sun_exposure_level = request.form.get("sun_exposure_level")
-        last_facial_date = request.form.get("last_facial_date") or None
+        conn = get_db_connection()
 
-        notes1 = request.form.get("notes1")
-        notes2 = request.form.get("notes2")
-        notes3 = request.form.get("notes3")
+        if conn.autocommit:
+            raise ClientFieldCryptoError(
+                "Protected operation requires a transaction."
+            )
 
-        cur.execute("""
-            SELECT health_profile_id
-            FROM client_health_profile
-            WHERE client_id = %s
-              AND spa_id = %s
-        """, (client_id, client_spa_id))
+        with conn.cursor() as cur:
 
-        existing_profile = cur.fetchone()
+            # Preserve tenant and workspace authorization.
+            # Serialize protected writes for this client.
 
-        if existing_profile:
-            cur.execute("""
-                UPDATE client_health_profile
-                SET
-                    sex = %s,
-                    skin_type_id = %s,
-                    fitzpatrick_id = %s,
-                    skin_concerns = %s,
-                    skin_conditions = %s,
-                    allergies = %s,
-                    medications = %s,
-                    current_medical_conditions = %s,
-                    past_medical_treatments = %s,
-                    recent_injections = %s,
-                    recent_laser = %s,
-                    pregnant = %s,
-                    nursing = %s,
-                    using_retinol = %s,
-                    using_accutane = %s,
-                    sun_exposure_level = %s,
-                    last_facial_date = %s,
-                    notes1 = %s,
-                    notes2 = %s,
-                    notes3 = %s,
-                    last_updated = CURRENT_DATE
+            client_sql = """
+                SELECT
+                    client_id,
+                    first_name,
+                    last_name,
+                    spa_id,
+                    business_unit_id
+                FROM clients
                 WHERE client_id = %s
                   AND spa_id = %s
-            """, (
-                sex, skin_type_id, fitzpatrick_id, skin_concerns,
-                skin_conditions, allergies, medications,
-                current_medical_conditions, past_medical_treatments,
-                recent_injections, recent_laser, pregnant, nursing,
-                using_retinol, using_accutane, sun_exposure_level,
-                last_facial_date, notes1, notes2, notes3,
-                client_id, client_spa_id
-            ))
-        else:
-            cur.execute("""
-                INSERT INTO client_health_profile (
-                    spa_id,
+                  AND business_unit_id = %s
+            """
+
+            client_sql += (
+                " FOR UPDATE" if is_post else " FOR SHARE"
+            )
+
+            cur.execute(
+                client_sql,
+                (client_id, spa_id, business_unit_id),
+            )
+
+            client = cur.fetchone()
+
+            if not client:
+                flash(
+                    "Client not found or not authorized.",
+                    "error",
+                )
+                return redirect(url_for("clients_home"))
+
+            client_spa_id = client[3]
+
+            config = require_client_encryption_ready(
+                cur,
+                os.environ,
+            )
+
+            # Explicit column order preserves the existing
+            # positional template contract.
+            profile_sql = """
+                SELECT
+                    health_profile_id,
                     client_id,
                     sex,
                     skin_type_id,
@@ -125420,88 +126230,329 @@ def client_health_profile(client_id):
                     last_facial_date,
                     notes1,
                     notes2,
-                    notes3
+                    notes3,
+                    last_updated,
+                    created_at,
+                    spa_id,
+                    client_field_storage_state,
+                    xmin::text
+                FROM client_health_profile
+                WHERE client_id = %s
+                  AND spa_id = %s
+            """
+
+            profile_sql += (
+                " FOR UPDATE" if is_post else " FOR SHARE"
+            )
+
+            cur.execute(
+                profile_sql,
+                (client_id, client_spa_id),
+            )
+
+            stored_profile = cur.fetchone()
+
+            context = {
+                "spa_id": client_spa_id,
+                "client_id": client_id,
+                "config": config,
+            }
+
+            profile = None
+            previous_values = None
+
+            revision_prefix = (
+                f"{client_spa_id}:"
+                f"{business_unit_id}:"
+                f"{client_id}:"
+            )
+
+            if stored_profile is not None:
+
+                previous_values = decrypt_health_fields(
+                    {
+                        "allergies": stored_profile[7],
+                        "medications": stored_profile[8],
+                    },
+                    storage_state=stored_profile[25],
+                    **context,
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-            """, (
-                client_spa_id, client_id, sex, skin_type_id, fitzpatrick_id,
-                skin_concerns, skin_conditions, allergies, medications,
-                current_medical_conditions, past_medical_treatments,
-                recent_injections, recent_laser, pregnant, nursing,
-                using_retinol, using_accutane, sun_exposure_level,
-                last_facial_date, notes1, notes2, notes3
-            ))
 
-        conn.commit()
-        cur.close()
-        conn.close()
+                # Never render ciphertext or migration metadata.
+                profile = list(stored_profile[:25])
 
-        flash("Pre-session intake saved successfully.", "success")
+                profile[7] = previous_values["allergies"]
+                profile[8] = previous_values["medications"]
 
-        if appointment_id:
-            return redirect(url_for(
-                "post_appointment_wrap_up",
+                profile_revision = (
+                    revision_prefix
+                    + f"{stored_profile[0]}:"
+                    + stored_profile[26]
+                )
+
+            else:
+                profile_revision = revision_prefix + "new"
+
+            if is_post:
+
+                # Reject missing, duplicate or stale revision data.
+                # This is a concurrency check, not authorization.
+
+                if request.form.getlist(
+                    "client_health_revision"
+                ) != [profile_revision]:
+
+                    flash(
+                        "This client profile may have changed. "
+                        "Please reopen it and review your changes.",
+                        "error",
+                    )
+
+                    return redirect(url_for(
+                        "client_health_profile",
+                        client_id=client_id,
+                        appointment_id=appointment_id,
+                        date=selected_date,
+                    ))
+
+                submitted = {}
+
+                for column in ("allergies", "medications"):
+
+                    values = request.form.getlist(column)
+
+                    if len(values) != 1:
+                        raise ClientFieldCryptoError(
+                            "Protected form values are incomplete."
+                        )
+
+                    value = values[0]
+
+                    # Preserve existing NULL values when their
+                    # displayed blank fields are left unchanged.
+                    if (
+                        previous_values is not None
+                        and previous_values[column] is None
+                        and value == ""
+                    ):
+                        value = None
+
+                    submitted[column] = value
+
+                state, encrypted = encrypt_health_fields(
+                    submitted,
+                    **context,
+                )
+
+                # Only ciphertext is included in protected
+                # database write parameters.
+
+                fields = {
+                    "sex": request.form.get("sex") or None,
+                    "skin_type_id": (
+                        request.form.get("skin_type_id") or None
+                    ),
+                    "fitzpatrick_id": (
+                        request.form.get("fitzpatrick_id") or None
+                    ),
+                    "skin_concerns": request.form.get("skin_concerns"),
+                    "skin_conditions": request.form.get("skin_conditions"),
+                    "allergies": encrypted["allergies"],
+                    "medications": encrypted["medications"],
+                    "current_medical_conditions": request.form.get(
+                        "current_medical_conditions"
+                    ),
+                    "past_medical_treatments": request.form.get(
+                        "past_medical_treatments"
+                    ),
+                    "recent_injections": parse_bool(
+                        request.form.get("recent_injections")
+                    ),
+                    "recent_laser": parse_bool(
+                        request.form.get("recent_laser")
+                    ),
+                    "pregnant": parse_bool(
+                        request.form.get("pregnant")
+                    ),
+                    "nursing": parse_bool(
+                        request.form.get("nursing")
+                    ),
+                    "using_retinol": parse_bool(
+                        request.form.get("using_retinol")
+                    ),
+                    "using_accutane": parse_bool(
+                        request.form.get("using_accutane")
+                    ),
+                    "sun_exposure_level": request.form.get(
+                        "sun_exposure_level"
+                    ),
+                    "last_facial_date": (
+                        request.form.get("last_facial_date") or None
+                    ),
+                    "notes1": request.form.get("notes1"),
+                    "notes2": request.form.get("notes2"),
+                    "notes3": request.form.get("notes3"),
+                    "client_field_storage_state": state,
+                }
+
+                # SQL identifiers originate exclusively from
+                # the fixed application-defined mapping above.
+
+                columns = tuple(fields)
+                values = tuple(fields.values())
+
+                if stored_profile is not None:
+
+                    assignments = ", ".join(
+                        column + " = %s"
+                        for column in columns
+                    )
+
+                    cur.execute(
+                        "UPDATE client_health_profile SET "
+                        + assignments
+                        + ", last_updated = CURRENT_DATE "
+                        + "WHERE client_id = %s AND spa_id = %s "
+                        + "AND client_field_storage_state = 1 "
+                        + "AND xmin::text = %s",
+                        values + (
+                            client_id,
+                            client_spa_id,
+                            stored_profile[26],
+                        ),
+                    )
+
+                else:
+
+                    insert_columns = (
+                        "spa_id", "client_id"
+                    ) + columns
+
+                    placeholders = ", ".join(
+                        ["%s"] * len(insert_columns)
+                    )
+
+                    cur.execute(
+                        "INSERT INTO client_health_profile ("
+                        + ", ".join(insert_columns)
+                        + ") VALUES ("
+                        + placeholders
+                        + ")",
+                        (
+                            client_spa_id,
+                            client_id,
+                        ) + values,
+                    )
+
+                if cur.rowcount != 1:
+                    raise ClientFieldCryptoError(
+                        "Unexpected protected record update count."
+                    )
+
+                conn.commit()
+
+                flash(
+                    "Pre-session intake saved successfully.",
+                    "success",
+                )
+
+                if appointment_id:
+                    return redirect(url_for(
+                        "post_appointment_wrap_up",
+                        appointment_id=appointment_id,
+                        date=selected_date,
+                    ))
+
+                return redirect(url_for("clients_home"))
+
+            cur.execute("""
+                SELECT sex_type_id, sex_type
+                FROM sex
+                ORDER BY sex_type
+            """)
+
+            sex_options = cur.fetchall()
+
+            cur.execute("""
+                SELECT skin_type_id, skin_type_name
+                FROM skin_types
+                WHERE spa_id = %s
+                ORDER BY skin_type_name
+            """, (client_spa_id,))
+
+            skin_types = cur.fetchall()
+
+            cur.execute("""
+                SELECT fitzpatrick_id, fitzpatrick_level, description
+                FROM fitzpatrick_types
+                ORDER BY fitzpatrick_id
+            """)
+
+            fitzpatrick_types = cur.fetchall()
+
+            client_information_labels = (
+                get_client_information_labels(
+                    cur,
+                    spa_id=spa_id,
+                    business_unit_id=business_unit_id,
+                )
+            )
+
+            security_csrf_token = _security_form_csrf_token()
+
+            if not security_csrf_token:
+                raise ClientFieldCryptoError(
+                    "Protected form security unavailable."
+                )
+
+            response = make_response(render_template(
+                "client_health_profile.html",
+                client=client,
                 appointment_id=appointment_id,
-                date=selected_date
+                selected_date=selected_date,
+                profile=profile,
+                profile_revision=profile_revision,
+                security_csrf_token=security_csrf_token,
+                sex_options=sex_options,
+                skin_types=skin_types,
+                fitzpatrick_types=fitzpatrick_types,
+                client_information_labels=client_information_labels,
             ))
+
+            response.headers["Cache-Control"] = (
+                "no-store, private, max-age=0"
+            )
+
+            response.headers["Pragma"] = "no-cache"
+
+            return response
+
+    except Exception:
+
+        # Do not expose database errors, ciphertext,
+        # submitted values or encryption configuration.
+        app.logger.warning(
+            "Protected client health operation failed."
+        )
+
+        flash(
+            "Client health information could not be processed. "
+            "Please try again or contact support.",
+            "error",
+        )
 
         return redirect(url_for("clients_home"))
 
-    cur.execute("""
-        SELECT sex_type_id, sex_type
-        FROM sex
-        ORDER BY sex_type
-    """)
-    sex_options = cur.fetchall()
-
-    cur.execute("""
-        SELECT skin_type_id, skin_type_name
-        FROM skin_types
-        WHERE spa_id = %s
-        ORDER BY skin_type_name
-    """, (client_spa_id,))
-    skin_types = cur.fetchall()
-
-    cur.execute("""
-        SELECT fitzpatrick_id, fitzpatrick_level, description
-        FROM fitzpatrick_types
-        ORDER BY fitzpatrick_id
-    """)
-    fitzpatrick_types = cur.fetchall()
-
-    cur.execute("""
-        SELECT *
-        FROM client_health_profile
-        WHERE client_id = %s
-          AND spa_id = %s
-    """, (client_id, client_spa_id))
-
-    profile = cur.fetchone()
-
-    client_information_labels = (
-        get_client_information_labels(
-            cur,
-            spa_id=spa_id,
-            business_unit_id=business_unit_id,
-        )
-    )
-
-    cur.close()
-    conn.close()
-
-    return render_template(
-        "client_health_profile.html",
-        client=client,
-        appointment_id=appointment_id,
-        selected_date=selected_date,
-        profile=profile,
-        sex_options=sex_options,
-        skin_types=skin_types,
-        fitzpatrick_types=fitzpatrick_types,
-        client_information_labels=(
-            client_information_labels
-        )
-    )
+    finally:
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                app.logger.warning(
+                    "Protected client transaction cleanup failed."
+                )
+            finally:
+                conn.close()
 
 
 

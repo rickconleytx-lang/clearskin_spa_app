@@ -4,6 +4,15 @@
 
 {% block content %}
 
+{% from "client_field_indicators.html" import encrypted_field_legend %}
+{% set active_encrypted_fields = [] %}
+{% if import_data.get("client_import_revision_token")
+      and psp_active_encrypted_health_fields is defined %}
+    {% set active_encrypted_fields =
+        psp_active_encrypted_health_fields() %}
+{% endif %}
+
+
 <div class="page-title">
     <h1>Map Import Columns</h1>
 </div>
@@ -25,8 +34,32 @@
     <strong>{{ import_data.display_name }} Import</strong>
     <div class="muted-text" style="margin-top:5px;">
         {{ import_data.total_rows }} data rows detected.
-        Fields marked Required must be mapped before continuing.
+        {% if import_data.entity_type != "clients" %}
+            Fields marked Required must be mapped before continuing.
+        {% endif %}
     </div>
+
+    {% if import_data.entity_type == "clients" %}
+        <div style="margin-top:12px; line-height:1.5;">
+            <p style="margin:0 0 10px;">
+                Your file's column names do not need to match
+                PSP field names. Simply select the corresponding
+                PSP field for each column.
+            </p>
+
+            <p style="margin:0 0 10px;">
+                <strong>Required PSP fields:</strong>
+                First Name and Last Name must be mapped
+                before continuing.
+            </p>
+
+            <p style="margin:0;">
+                <strong>Example:</strong>
+                Given Name can be mapped to First Name,
+                and Surname can be mapped to Last Name.
+            </p>
+        </div>
+    {% endif %}
 </div>
 
 <form method="POST">
@@ -35,8 +68,12 @@
         name="security_csrf_token"
         value="{{ security_csrf_token }}"
     >
+    {% if import_data.entity_type == "clients" %}
+        <input type="hidden" name="expected_revision" value="{{ import_data.client_import_revision_token }}">
+    {% endif %}
 
     <div class="table-wrap">
+        {{ encrypted_field_legend(active_encrypted_fields) }}
         <table class="styled-report-table">
             <thead>
                 <tr>
@@ -68,7 +105,7 @@
                                             selected
                                         {% endif %}
                                     >
-                                        {{ field.label }}
+                                        {{ field.label }}{% if field.key in active_encrypted_fields %} &#128274;{% endif %}
                                         {% if field.required %}
                                             — Required
                                         {% endif %}

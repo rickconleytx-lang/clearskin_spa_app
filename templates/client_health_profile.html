@@ -1,7 +1,17 @@
 {% extends "base.html" %}
 
 {% block content %}
+
+{% from "client_field_indicators.html" import encrypted_field_lock, encrypted_field_legend %}
+{% set active_encrypted_fields = (
+    psp_active_encrypted_health_fields()
+    if psp_active_encrypted_health_fields is defined
+    else []
+) %}
+
 <h1>Client Information</h1>
+{{ encrypted_field_legend(active_encrypted_fields) }}
+
 
 {% if client %}
     <h2>{{ client[1] }} {{ client[2] }}</h2>
@@ -21,6 +31,8 @@
 </div>
 
 <form method="POST" action="{{ url_for('client_health_profile', client_id=client[0], date=selected_date) }}">
+    <input type="hidden" name="client_health_revision" value="{{ profile_revision }}">
+    <input type="hidden" name="security_csrf_token" value="{{ security_csrf_token }}">
 
     <input type="hidden" name="appointment_id" value="{{ appointment_id or '' }}">
     <input type="hidden" name="date" value="{{ selected_date or '' }}">
@@ -43,7 +55,7 @@
 
         <!-- Sex remains a fixed PSP field. -->
         <div>
-            <label for="sex">Sex</label><br>
+            <label for="sex">Sex{{ encrypted_field_lock("sex", active_encrypted_fields) }}</label><br>
 
             <select id="sex" name="sex">
                 <option value="">-- Select --</option>
@@ -69,7 +81,7 @@
                     "skin_type_id",
                     "User Def 1"
                 ) }}
-            </label><br>
+            {{ encrypted_field_lock("skin_type_id", active_encrypted_fields) }}</label><br>
 
             <select id="skin_type_id" name="skin_type_id">
                 <option value="">-- Select --</option>
@@ -95,7 +107,7 @@
                     "fitzpatrick_id",
                     "User Def 2"
                 ) }}
-            </label><br>
+            {{ encrypted_field_lock("fitzpatrick_id", active_encrypted_fields) }}</label><br>
 
             <select id="fitzpatrick_id" name="fitzpatrick_id">
                 <option value="">-- Select --</option>
@@ -125,7 +137,7 @@
                     "skin_concerns",
                     "User Def 3"
                 ) }}
-            </label><br>
+            {{ encrypted_field_lock("skin_concerns", active_encrypted_fields) }}</label><br>
 
             <textarea
                 id="skin_concerns"
@@ -142,7 +154,7 @@
                     "skin_conditions",
                     "User Def 4"
                 ) }}
-            </label><br>
+            {{ encrypted_field_lock("skin_conditions", active_encrypted_fields) }}</label><br>
 
             <textarea
                 id="skin_conditions"
@@ -159,13 +171,13 @@
                     "allergies",
                     "User Def 5"
                 ) }}
-            </label><br>
+            {{ encrypted_field_lock("allergies", active_encrypted_fields) }}</label><br>
 
             <textarea
                 id="allergies"
                 name="allergies"
                 rows="3"
-            >{{ profile[7] if profile else '' }}</textarea>
+            >{{ profile[7] if profile and profile[7] is not none else '' }}</textarea>
         </div>
 
         <br>
@@ -176,13 +188,13 @@
                     "medications",
                     "User Def 6"
                 ) }}
-            </label><br>
+            {{ encrypted_field_lock("medications", active_encrypted_fields) }}</label><br>
 
             <textarea
                 id="medications"
                 name="medications"
                 rows="3"
-            >{{ profile[8] if profile else '' }}</textarea>
+            >{{ profile[8] if profile and profile[8] is not none else '' }}</textarea>
         </div>
 
         <br>
@@ -193,7 +205,7 @@
                     "current_medical_conditions",
                     "User Def 7"
                 ) }}
-            </label><br>
+            {{ encrypted_field_lock("current_medical_conditions", active_encrypted_fields) }}</label><br>
 
             <textarea
                 id="current_medical_conditions"
@@ -210,7 +222,7 @@
                     "past_medical_treatments",
                     "User Def 8"
                 ) }}
-            </label><br>
+            {{ encrypted_field_lock("past_medical_treatments", active_encrypted_fields) }}</label><br>
 
             <textarea
                 id="past_medical_treatments"
@@ -258,7 +270,7 @@
                     "recent_injections",
                     "User Def 9"
                 ) }}
-            </label><br>
+            {{ encrypted_field_lock("recent_injections", active_encrypted_fields) }}</label><br>
 
             <select id="recent_injections" name="recent_injections">
                 <option
@@ -296,7 +308,7 @@
                     "recent_laser",
                     "User Def 10"
                 ) }}
-            </label><br>
+            {{ encrypted_field_lock("recent_laser", active_encrypted_fields) }}</label><br>
 
             <select id="recent_laser" name="recent_laser">
                 <option
@@ -334,7 +346,7 @@
                     "pregnant",
                     "User Def 11"
                 ) }}
-            </label><br>
+            {{ encrypted_field_lock("pregnant", active_encrypted_fields) }}</label><br>
 
             <select id="pregnant" name="pregnant">
                 <option
@@ -372,7 +384,7 @@
                     "nursing",
                     "User Def 12"
                 ) }}
-            </label><br>
+            {{ encrypted_field_lock("nursing", active_encrypted_fields) }}</label><br>
 
             <select id="nursing" name="nursing">
                 <option
@@ -410,7 +422,7 @@
                     "using_retinol",
                     "User Def 13"
                 ) }}
-            </label><br>
+            {{ encrypted_field_lock("using_retinol", active_encrypted_fields) }}</label><br>
 
             <select id="using_retinol" name="using_retinol">
                 <option
@@ -448,7 +460,7 @@
                     "using_accutane",
                     "User Def 14"
                 ) }}
-            </label><br>
+            {{ encrypted_field_lock("using_accutane", active_encrypted_fields) }}</label><br>
 
             <select id="using_accutane" name="using_accutane">
                 <option
@@ -519,7 +531,7 @@
                     "sun_exposure_level",
                     "User Def 15"
                 ) }}
-            </label><br>
+            {{ encrypted_field_lock("sun_exposure_level", active_encrypted_fields) }}</label><br>
 
             <input
                 type="text"
@@ -537,7 +549,7 @@
                     "last_facial_date",
                     "User Def 16"
                 ) }}
-            </label><br>
+            {{ encrypted_field_lock("last_facial_date", active_encrypted_fields) }}</label><br>
 
             <input
                 type="date"
@@ -555,7 +567,7 @@
                     "notes1",
                     "User Def 17"
                 ) }}
-            </label><br>
+            {{ encrypted_field_lock("notes1", active_encrypted_fields) }}</label><br>
 
             <textarea
                 id="notes1"
@@ -572,7 +584,7 @@
                     "notes2",
                     "User Def 18"
                 ) }}
-            </label><br>
+            {{ encrypted_field_lock("notes2", active_encrypted_fields) }}</label><br>
 
             <textarea
                 id="notes2"
@@ -589,7 +601,7 @@
                     "notes3",
                     "User Def 19"
                 ) }}
-            </label><br>
+            {{ encrypted_field_lock("notes3", active_encrypted_fields) }}</label><br>
 
             <textarea
                 id="notes3"

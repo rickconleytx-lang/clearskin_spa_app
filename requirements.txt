@@ -54,3 +54,4 @@ hpack==4.2.0
 hyperframe==6.1.0
 anyio==4.16.0
 h11==0.16.0
+XlsxWriter==3.3.5

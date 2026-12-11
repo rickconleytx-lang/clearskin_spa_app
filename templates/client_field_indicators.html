@@ -1,0 +1,18 @@
+{% macro encrypted_field_lock(field_key, active_fields) -%}
+    {%- if field_key in active_fields %}
+        <span class="psp-encrypted-field-lock"
+              role="img"
+              aria-label="This field is encrypted at rest."
+              title="This field is encrypted at rest."
+              style="margin-left:5px; font-size:0.9em;">&#128274;</span>
+    {%- endif %}
+{%- endmacro %}
+
+{% macro encrypted_field_legend(active_fields) -%}
+    {%- if active_fields %}
+        <p class="psp-encrypted-field-legend"
+           style="font-size:0.9rem; margin:12px 0 18px;">
+            &#128274; indicates encrypted fields
+        </p>
+    {%- endif %}
+{%- endmacro %}

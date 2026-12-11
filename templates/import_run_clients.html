@@ -135,6 +135,7 @@
                     name="security_csrf_token"
                     value="{{ security_csrf_token }}"
                 >
+                <input type="hidden" name="expected_revision" value="{{ import_data.client_import_revision_token }}">
 
                 <button
                     type="submit"
@@ -174,6 +175,7 @@
                         name="security_csrf_token"
                         value="{{ security_csrf_token }}"
                     >
+                    <input type="hidden" name="expected_revision" value="{{ import_data.client_import_revision_token }}">
 
                     <button type="submit" class="btn">
                         {% if import_data.approved_rows > 0 %}
@@ -375,6 +377,7 @@
                                                     name="security_csrf_token"
                                                     value="{{ security_csrf_token }}"
                                                 >
+                                                <input type="hidden" name="expected_revision" value="{{ import_data.client_import_revision_token }}">
                                                 <button
                                                     type="submit"
                                                     name="decision"
@@ -407,6 +410,7 @@
                                                     name="security_csrf_token"
                                                     value="{{ security_csrf_token }}"
                                                 >
+                                                <input type="hidden" name="expected_revision" value="{{ import_data.client_import_revision_token }}">
                                                 <button
                                                     type="submit"
                                                     name="decision"
@@ -432,6 +436,7 @@
                                                 name="security_csrf_token"
                                                 value="{{ security_csrf_token }}"
                                             >
+                                            <input type="hidden" name="expected_revision" value="{{ import_data.client_import_revision_token }}">
                                             <button
                                                 type="submit"
                                                 name="decision"

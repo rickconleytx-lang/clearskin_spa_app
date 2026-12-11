@@ -44,8 +44,17 @@
             >
 
             <small class="muted-text">
-                CSV (.csv) or Excel (.xlsx), 10 MB maximum.
-                The first row must contain column headings.
+                {% if request.endpoint == "client_import_upload" %}
+                    CSV (.csv) or Excel Workbook (.xlsx), 10 MB maximum.
+                    The first row must contain column headings.
+                    <br><br>
+                    <strong>Tip:</strong> CSV files are recommended
+                    for large imports because they generally process
+                    faster than Excel files.
+                {% else %}
+                    CSV (.csv) or Excel (.xlsx), 10 MB maximum.
+                    The first row must contain column headings.
+                {% endif %}
             </small>
         </div>
 

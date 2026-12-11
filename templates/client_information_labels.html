@@ -4,6 +4,14 @@
 
 {% block content %}
 
+{% from "client_field_indicators.html" import encrypted_field_lock, encrypted_field_legend %}
+{% set active_encrypted_fields = (
+    psp_active_encrypted_health_fields()
+    if psp_active_encrypted_health_fields is defined
+    else []
+) %}
+
+
 <div style="max-width: 1050px; margin: 0 auto;">
 
     <h1>Client Information Labels</h1>
@@ -17,6 +25,8 @@
         Only the labels displayed to users are changed. The underlying
         Client Information fields and database structure never change.
     </p>
+
+    {{ encrypted_field_legend(active_encrypted_fields) }}
 
     <div class="page-tool-pills"
          style="margin: 0 0 22px;">
@@ -138,6 +148,7 @@
 
                                 <div style="font-weight:700;">
                                     {{ definition.default_label }}
+                                    {{ encrypted_field_lock(definition.field_key, active_encrypted_fields) }}
                                 </div>
 
                                 <div>
