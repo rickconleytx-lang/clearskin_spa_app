@@ -41106,6 +41106,36 @@ register_backup_reporting_api(
 )
 
 
+from services.master_admin_backup_api import (
+    register_master_admin_backup_api,
+)
+
+
+def _master_admin_manual_backup_identity():
+    context = getattr(g, "master_admin_api", None)
+
+    if not isinstance(context, dict):
+        return None
+
+    if context.get("role") != "master_admin":
+        return None
+
+    user_id = context.get("master_admin_user_id")
+
+    if type(user_id) is not int or user_id <= 0:
+        return None
+
+    return str(user_id)
+
+
+register_master_admin_backup_api(
+    app,
+    get_connection=get_db_connection,
+    require_master_admin=master_admin_api_required,
+    get_admin_identity=_master_admin_manual_backup_identity,
+)
+
+
 @app.before_request
 def load_spa():
 
@@ -41115,7 +41145,13 @@ def load_spa():
     #
     # Every protected /api/master-admin/ route must use
     # master_admin_api_required.
-    if request.path.startswith("/api/master-admin/"):
+    if (
+        request.path.startswith("/api/master-admin/")
+        or request.path in {
+            "/api/backup-worker/poll",
+            "/api/backup-worker/result",
+        }
+    ):
         return
 
     if request.endpoint in (
@@ -67800,9 +67836,30 @@ def master_admin_website_peachbook_preview():
 @login_required
 @master_admin_required
 def master_admin_home():
-    return render_template(
-        "master_admin_home.html"
+    from services.master_admin_backup_web import (
+        dashboard_backup_health,
     )
+
+    return render_template(
+        "master_admin_home.html",
+        system_backup_health=dashboard_backup_health(
+            get_db_connection
+        ),
+    )
+
+
+from services.master_admin_backup_web import (
+    register_master_admin_backup_web,
+)
+
+register_master_admin_backup_web(
+    app,
+    get_connection=get_db_connection,
+    login_required=login_required,
+    master_admin_required=master_admin_required,
+    csrf_token=_security_form_csrf_token,
+    csrf_valid=_security_form_csrf_valid,
+)
 
 
 #########################################

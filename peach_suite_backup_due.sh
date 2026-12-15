@@ -20,6 +20,44 @@ fi
 
 mkdir -p "$LOG_DIR"
 
+# Shared execution protection for scheduled and manual
+# system backups. Keep descriptor 9 open for this
+# process and its backup descendants.
+EXECUTION_LOCK="$LOG_DIR/backup_execution.flock"
+
+PREVIOUS_UMASK="$(umask)"
+umask 077
+exec 9>>"$EXECUTION_LOCK"
+umask "$PREVIOUS_UMASK"
+
+echo "Backup scheduler: waiting for shared execution lock."
+
+/usr/bin/python3 -c '
+import fcntl
+import os
+import stat
+import sys
+
+fd = 9
+info = os.fstat(fd)
+current = os.lstat(sys.argv[1])
+
+if (
+    not stat.S_ISREG(info.st_mode)
+    or info.st_uid != os.getuid()
+    or info.st_mode & 0o022
+    or info.st_nlink != 1
+    or (info.st_dev, info.st_ino)
+        != (current.st_dev, current.st_ino)
+):
+    raise SystemExit("Invalid backup execution lock.")
+
+fcntl.flock(fd, fcntl.LOCK_EX)
+' "$EXECUTION_LOCK"
+
+echo "Backup scheduler: shared execution lock acquired."
+
+
 LOCK_PID_FILE="$LOCK_DIR/pid"
 
 acquire_backup_lock() {

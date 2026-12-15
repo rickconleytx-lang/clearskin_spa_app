@@ -1,0 +1,392 @@
+{% extends "base.html" %}
+
+{% block content %}
+
+<style>
+.psp-backup-panel {
+    background: var(--card-bg, #fff);
+    border: 1px solid #dbe3eb;
+    border-radius: 14px;
+    padding: 22px;
+    margin: 18px 0;
+}
+.psp-backup-details {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+    gap: 14px;
+    margin: 16px 0;
+}
+.psp-backup-label {
+    color: #64748b;
+    font-size: .9rem;
+}
+.psp-backup-green { color: #16803c; }
+.psp-backup-red { color: #b91c1c; }
+.psp-backup-yellow { color: #946200; }
+.psp-backup-gray { color: #64748b; }
+.psp-backup-history {
+    width: 100%;
+    border-collapse: collapse;
+}
+.psp-backup-history th,
+.psp-backup-history td {
+    padding: 12px;
+    text-align: left;
+    border-bottom: 1px solid #dbe3eb;
+}
+</style>
+
+<a href="{{ url_for('master_admin_home') }}"
+   class="btn">
+    Back to Master Admin Dashboard
+</a>
+
+<h1>System Backup</h1>
+
+<p>
+    Manage manual system backups and monitor the
+    existing nightly backup.
+</p>
+
+<section class="psp-backup-panel">
+
+    <h2>Nightly Backup Health</h2>
+
+    <strong class="psp-backup-{{ monitoring.status }}">
+        {{ monitoring.status_text }}
+    </strong>
+
+    {% for source in monitoring.sources %}
+
+    <h3>{{ source.source_key }}</h3>
+
+    <div class="psp-backup-details">
+
+        <div>
+            <div class="psp-backup-label">
+                Last Successful Backup
+            </div>
+            {{ format_time(source.last_success_at) }}
+        </div>
+
+        <div>
+            <div class="psp-backup-label">
+                Last Report Received
+            </div>
+            {{ format_time(source.last_received_at) }}
+        </div>
+
+        <div>
+            <div class="psp-backup-label">
+                iCloud Drive
+            </div>
+            {{ source.icloud_status | title }}
+        </div>
+
+        <div>
+            <div class="psp-backup-label">
+                PeachVault
+            </div>
+            {{ source.peachvault_status | title }}
+        </div>
+
+    </div>
+
+    {% else %}
+        <p>No enabled backup sources are configured.</p>
+    {% endfor %}
+
+    <div class="psp-backup-label">
+        Next Scheduled Nightly Backup
+    </div>
+
+    <strong>{{ next_nightly }}</strong>
+
+    <p>All displayed times are Central Time.</p>
+
+</section>
+
+<section class="psp-backup-panel">
+
+    <h2>Manual System Backup</h2>
+
+    <div class="psp-backup-details">
+
+        <div>
+            <div class="psp-backup-label">
+                iMac Backup Worker
+            </div>
+
+            {% if not worker.configured %}
+                <strong>Not Configured</strong>
+            {% elif worker.online %}
+                <strong class="psp-backup-green">
+                    Online
+                </strong>
+            {% else %}
+                <strong class="psp-backup-yellow">
+                    Unavailable
+                </strong>
+            {% endif %}
+        </div>
+
+        <div>
+            <div class="psp-backup-label">
+                Backup Activity
+            </div>
+
+            <strong>
+                {% if active %}
+                    {{ active.status | title }}
+                {% elif worker.online %}
+                    {{ worker.status | title }}
+                {% else %}
+                    Unknown
+                {% endif %}
+            </strong>
+        </div>
+
+        <div>
+            <div class="psp-backup-label">
+                Last Manual Backup Success
+            </div>
+
+            {% if last_manual %}
+                {{ format_time(last_manual.finished_at) }}
+            {% else %}
+                None recorded
+            {% endif %}
+        </div>
+
+        <div>
+            <div class="psp-backup-label">
+                Worker Last Seen
+            </div>
+
+            {{ format_time(worker.last_seen_at) }}
+        </div>
+
+    </div>
+
+    {% if active %}
+        <p>
+            A manual backup request is currently
+            {{ active.status }}.
+        </p>
+    {% endif %}
+
+    {% if worker.configured and not worker.online %}
+        <p>
+            The iMac worker is currently unavailable.
+            Unclaimed requests expire after five minutes.
+        </p>
+    {% endif %}
+
+    <form method="post"
+          action="{{ url_for('master_admin_system_backup') }}">
+
+        <input type="hidden"
+               name="csrf_token"
+               value="{{ csrf_token }}">
+
+        <input type="hidden"
+               name="idempotency_key"
+               value="{{ idempotency_key }}">
+
+        {% if worker.configured and not active %}
+
+            <p>
+                <label>
+                    <input type="checkbox"
+                           name="confirm_backup"
+                           value="yes"
+                           required>
+                    Confirm full manual system backup.
+                </label>
+            </p>
+
+        {% endif %}
+
+        <button type="submit"
+                class="btn"
+                {% if not worker.configured or active %}
+                    disabled
+                {% endif %}>
+            Start Manual Backup
+        </button>
+
+        <a href="{{ url_for('master_admin_system_backup') }}"
+           class="btn">
+            Refresh Status
+        </a>
+
+    </form>
+
+    <p>
+        Manual backups do not replace the required
+        nightly 10:00 PM backup.
+    </p>
+
+</section>
+
+<section class="psp-backup-panel">
+
+    <h2>System Backup History</h2>
+
+    <form method="get"
+          action="{{ url_for('master_admin_system_backup') }}"
+          style="display: flex; flex-wrap: wrap; align-items: center; gap: 12px;">
+
+        <label for="backup-history-kind">
+            Backup Type
+        </label>
+
+        <select id="backup-history-kind" name="kind">
+            {% for key, label in [
+                ('all', 'All Backups'),
+                ('reported', 'iMac Reported Backups'),
+                ('manual', 'Manual Backups')
+            ] %}
+                <option value="{{ key }}"
+                    {% if history_page.kind == key %}
+                        selected
+                    {% endif %}>
+                    {{ label }}
+                </option>
+            {% endfor %}
+        </select>
+
+        <button type="submit" class="btn">
+            Apply Filter
+        </button>
+    </form>
+
+    {% if history_page['items'] %}
+
+    <div style="overflow-x: auto;">
+
+        <table class="psp-backup-history">
+
+            <thead>
+                <tr>
+                    <th>Event Time</th>
+                    <th>Source</th>
+                    <th>Status</th>
+                    <th>Requested</th>
+                    <th>Started</th>
+                    <th>Completed</th>
+                    <th>iCloud Drive</th>
+                    <th>PeachVault</th>
+                    <th>Details</th>
+                </tr>
+            </thead>
+
+            <tbody>
+
+            {% for item in history_page['items'] %}
+
+                <tr>
+                    <td>{{ format_time(item.event_at) }}</td>
+
+                    <td>
+                        {% if item.kind == "reported" %}
+                            iMac Reported Backup
+                            <div class="psp-backup-label">
+                                {{ item.source_key }}
+                            </div>
+                        {% elif item.request_source == "web" %}
+                            Manual — PSP Web
+                        {% elif item.request_source == "swift" %}
+                            Manual — Swift App
+                        {% else %}
+                            Manual — Unknown Source
+                        {% endif %}
+                    </td>
+
+                    <td>
+                        {% if item.status == "succeeded" %}
+                            <strong class="psp-backup-green">
+                                Success
+                            </strong>
+                        {% elif item.status == "failed" %}
+                            <strong class="psp-backup-red">
+                                Failed
+                            </strong>
+                        {% elif item.status == "unverified" %}
+                            <strong class="psp-backup-yellow">
+                                Completion Unverified
+                            </strong>
+                        {% elif item.status == "pending" %}
+                            Waiting for iMac
+                        {% else %}
+                            {{ item.status | title }}
+                        {% endif %}
+                    </td>
+
+                    <td>{{ format_time(item.requested_at) }}</td>
+                    <td>{{ format_time(item.started_at) }}</td>
+                    <td>{{ format_time(item.finished_at) }}</td>
+
+                    <td>{{ item.icloud_status | title }}</td>
+                    <td>{{ item.peachvault_status | title }}</td>
+
+                    <td>{{ item.failure_code or "—" }}</td>
+                </tr>
+
+            {% endfor %}
+
+            </tbody>
+        </table>
+    </div>
+
+    <p>
+        Showing records
+        {{ history_page.offset + 1 }}
+        –
+        {{ history_page.offset + history_page['items'] | length }}.
+    </p>
+
+    {% else %}
+        <p>No backup history records found for this filter.</p>
+    {% endif %}
+
+    <div style="display: flex; flex-wrap: wrap; gap: 12px;">
+
+        {% if history_page.offset > 0 %}
+            <a class="btn"
+               href="{{ url_for(
+                   'master_admin_system_backup',
+                   kind=history_page.kind,
+                   offset=[0, history_page.offset - history_page.limit] | max
+               ) }}">
+                Previous Page
+            </a>
+        {% endif %}
+
+        {% if history_page.has_more %}
+            <a class="btn"
+               href="{{ url_for(
+                   'master_admin_system_backup',
+                   kind=history_page.kind,
+                   offset=history_page.offset + history_page.limit
+               ) }}">
+                Next Page
+            </a>
+        {% endif %}
+
+    </div>
+
+    <p>
+        History window: {{ history_page.history_days }} days.
+        All displayed times are Central Time.
+    </p>
+
+    <p class="psp-backup-label">
+        Historical iMac reports do not distinguish scheduled
+        backups from locally initiated backups.
+        Repeated reports of the same execution are consolidated.
+    </p>
+
+</section>
+
+{% endblock %}

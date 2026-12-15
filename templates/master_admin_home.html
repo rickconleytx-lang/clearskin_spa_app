@@ -29,6 +29,12 @@
         <div class="narrow-cards">
             {{ section_card("System Activity", "", url_for('system_activity')) }}
             {{ section_card(
+                "System Backup",
+                "Manage backups and view history — "
+                    ~ system_backup_health,
+                url_for('master_admin_system_backup')
+            ) }}
+            {{ section_card(
                 "AI Usage & Costs",
                 "Monitor Coach Peach Assist spending, budgets, and reservations",
                 url_for('master_admin_ai_financial')
